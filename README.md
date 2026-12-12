@@ -91,6 +91,10 @@ El ajuste se guarda y se aplica desde la siguiente transmisión D-STAR. La ganan
 sigue controlando el nivel. Para comparar con un Icom, empieza con **Low cut** y mantén el mismo
 nivel de micrófono durante la comparación. La mejora acústica requiere una prueba con el receptor real.
 
+En **Settings → Display → Theme → Night Shift Green** (en español, **Noche (verde)**),
+el texto y los indicadores aparecen en verde sobre negro. Al cambiar de tema se recuperan
+los colores personalizados.
+
 En **Settings → Display → Theme → Black/orange**, la pantalla usa fondo negro y texto y números
 naranja, incluidos los menús. El tema funciona con los estilos de pantalla existentes y conserva
 los colores personalizados para cuando selecciones otro tema.
