@@ -268,6 +268,13 @@ En un canal o VFO YSF, abre **Menú rápido › 9 WX**. **Buscar nodo** consulta
 enlazada. Para cambiarla, selecciona **Conectar por ID**, teclea los cinco dígitos y pulsa **OK**. **Desconectar**
 solicita cerrar el enlace. Espera el estado que confirma el nodo antes de hablar con PTT.
 
+Si el radio indica **RX** y después aparece **Sin respuesta**, revisa la fila **RX**.
+**Data FR 1/4** indica que llegó en orden el primer fragmento de los cuatro esperados.
+Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la suma de verificación.
+**DG-ID** indica que el filtro rechazó tráfico. **DN**, **VW** o **V/D-1** indican un modo de voz.
+El receptor vuelve a decodificar los bloques dañados usando el nivel de cada símbolo y conserva
+las comprobaciones de CRC. Esta segunda pasada se realiza en recepción, sin volver a transmitir.
+
 Cada comando se envía una sola vez. El radio da al nodo unos 600 ms adicionales para sincronizarse y espera
 la respuesta hasta seis segundos después de terminar la transmisión. Si aparece **Desconectado** junto con el
 nombre del nodo, la consulta tuvo éxito y el nodo está libre. Si aparece **Sin respuesta**, verifica el indicativo
