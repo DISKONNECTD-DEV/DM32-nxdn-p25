@@ -52,6 +52,20 @@ transmite en la frecuencia de recepción. Pulsa la tecla otra vez para recuperar
 Mantén pulsado **Back** para ir al VFO que ya tienes configurado en el radio.
 La pulsación corta sigue retrocediendo en los menús.
 
+### Radio FM y frecuencias dPMR446
+
+En **Ajustes → Teclas**, elige **FM comercial** (Broadcast FM) para una pulsación corta o larga. Desde la
+pantalla principal, usa la tecla para escuchar, gira la perilla para sintonizar y vuelve a usar la tecla para
+regresar al canal o VFO anterior. Empieza en 88.1 MHz y recuerda la estación hasta apagar el radio.
+
+En **RX** escribe **446003125**, pulsa **OK**, selecciona **dPMR** y mantén pulsado **OK** para guardar.
+Las memorias dPMR y AUTO y el editor de esta versión conservan los seis decimales. En el VFO usa **AUTO**
+para recibir dPMR. El controlador del FD6818 usa pasos de 10 Hz. Sin corrección de referencia, programa 446.003130 MHz para ese centro nominal.
+
+**English.** Assign **Broadcast FM** in **Settings → Keys** to a press or hold. Use the same shortcut to return.
+Type **446003125** in the RX field for dPMR446 channel 1, select **dPMR** and hold **OK** to save.
+Use **AUTO** in the VFO. Reception only.
+
 ## Editor de codeplug DM-32UV y DM-36
 
 En el DM-36, abre el BIN del codeplug o su respaldo ZIP de firmware abierto. Comprueba el tipo de canal y el NAC antes de escribir. Para verificar el resultado, vuelve a leer el radio y revisa el canal de control si usas P25 troncal.

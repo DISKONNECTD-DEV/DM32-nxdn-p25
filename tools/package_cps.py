@@ -53,6 +53,8 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         git("apply", str(ASSETS / "phase2-release-catalog.patch"))
         # The pinned editor reads a stock DCS word as a decimal number; the stock radio stores BCD nibbles (#338)
         git("apply", str(ASSETS / "stock-dcs-bcd.patch"))
+        git("apply", "-C1", str(ASSETS / "dpmr446.patch"))
+        subprocess.run(["node", "--test", str(tree / "tests/dpmr446.test.mjs")], check=True)
         for name in ("static/js/codeplug/protected-backup.js", "static/js/editor/protectedpart.js"):
             shutil.copyfile(editor_source / name, tree / name)
         # The matching package uses the same default signal tools as this firmware.
