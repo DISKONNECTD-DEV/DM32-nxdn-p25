@@ -262,6 +262,13 @@ entre los pads **BAT** y **SW** de la placa principal).
 
 Para cambiar el grupo sin editar el codeplug, abre **Menú rápido › TG** en el canal P25 o NXDN e introduce el ID con el teclado o las flechas; en YSF, **Menú rápido › Dest** edita el callsign de destino. **Menú rápido › Code** cambia NAC, RAN o DG-ID según el modo. Estos valores son temporales; usa **Guardar canal** si quieres conservarlos.
 
+### Pantalla de actualización
+
+Al entrar en **PC Loader** desde el firmware, la foto del gato aparece en todos
+los temas junto con el estado de conexión y la indicación para salir. La pantalla
+la dibuja la versión instalada, así que el cambio se verá al volver a entrar en
+PC Loader después de instalar esta versión. El cargador de fábrica queda intacto.
+
 ### WIRES-X desde el DM-32UV
 
 En un canal o VFO YSF, abre **Menú rápido › 9 WX**. **Buscar nodo** consulta qué nodo responde y muestra la sala
