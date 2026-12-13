@@ -876,7 +876,7 @@ index 2ed57b4..ebfe185 100644
  	c = base_cfg();
  	setup(&c);
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 70a5474..a6dc641 100644
+index 70a5474..40fb230 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
 @@ -1861,11 +1861,11 @@ static void test_tone_squelch(void)
@@ -955,7 +955,7 @@ index 70a5474..a6dc641 100644
  	CHECK(sm.view.state == RS_TX_DENIED && sm.view.tx_deny == TXDENY_NO_CALLSIGN && !hw.keyed);
  	req(RREQ_PTT, 0);
 -	cp_radio_name = "xe1abc";
-+	cp_radio_name = " NB2A-7";
++	cp_radio_name = " xe1abc-7";
  
  	// A full-speed codec can have a costly frame or lose time to an interrupt without unkeying.
  	capture_start("dstar");
@@ -963,7 +963,7 @@ index 70a5474..a6dc641 100644
  	CHECK(dstar_far.header.flags[0] == 0 && !memcmp(dstar_far.header.rpt1, "DIRECT  ", 8) &&
  	      !memcmp(dstar_far.header.rpt2, "DIRECT  ", 8) && !memcmp(dstar_far.header.ur, "CQCQCQ  ", 8));
  	CHECK(!memcmp(dstar_far.header.suffix, "    ", 4));
-+	CHECK(!memcmp(dstar_far.header.my, "NB2A    ", 8));
++	CHECK(!memcmp(dstar_far.header.my, "XE1ABC  ", 8));
 +	cp_radio_name = "";
 +	strcpy(settings_begin()->radio_name, "xe1abc/P");
 +	settings_end(now);
