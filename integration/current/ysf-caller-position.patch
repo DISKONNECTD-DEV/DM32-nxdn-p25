@@ -550,7 +550,7 @@ index f3c7da93..9d8586c1 100644
  | `CONFIG_ZONE_EDIT` | = `CHANNEL_EDIT` | the zone editor in a zone's list: add, move, copy here and remove channels; rename, copy and delete zones (`docs/spec/ui.md` 2.2). Needs `CONFIG_CHANNEL_EDIT`; without it a zone's list only goes to its channels |
  | `CONFIG_CONTACT_EDIT` | = `CHANNEL_EDIT` and `DMR` | the contact editor: a new contact from Find's Create contact or Save as contact in actions (`docs/spec/ui.md` 2.4). Needs `CONFIG_CHANNEL_EDIT` and `CONFIG_DMR`; without it contacts come only from a CPS |
 diff --git a/docs/spec/position.md b/docs/spec/position.md
-index c0ae7ce6..3bd89784 100644
+index c0ae7ce6..50ee6b3e 100644
 --- a/docs/spec/position.md
 +++ b/docs/spec/position.md
 @@ -19,6 +19,7 @@ the UI in `core/ui/ui_position.c` and Settings > Location, the debug link in `co
@@ -586,7 +586,7 @@ index c0ae7ce6..3bd89784 100644
 +| Shown | Home, on the line of the caller during its call: "Q1ABC 12.3 km NE", in turn with the speed and course every 3 s, as D-STAR's row (8). A screen that shows the call on lines of its own (240x320) puts it on a line under the caller, without the call sign |
 +| Debug link | the `ysf` view's `ysf.pos` (0 or 1), `ysf.pos_lat`, `ysf.pos_lon`, `ysf.pos_range`, `ysf.pos_dist_m`, `ysf.pos_bearing`, `ysf.pos_speed`, `ysf.pos_course` (65535: not said) |
 +
-+Not tried against a Yaesu radio: a Yaesu radio may send its position in a record that is not this one, and that is
++Not tried against another maker's radio: one may send its position in a record that is not this one, and that is
 +not read.
 +
 +## 10. Tests
@@ -601,7 +601,7 @@ index c0ae7ce6..3bd89784 100644
 +| `tests/host/radioCoreTest.c` `test_ysf_position` (`radioCoreTestAirInterop`) | DN and V/D mode 1 calls from a far engine with a station record, to the view with the distance and bearing, the speed and course and the debug link's keys; none for a call without a record, a status record, a bad sum; the place without a position of our own |
  | `tests/hil/test_gps.py` (opt-in) | the position keys and settings on the radio, with and without APRS |
 diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
-index 52705245..503f7e18 100644
+index 52705245..410e10d8 100644
 --- a/docs/user/07-channels-zones-vfo.md
 +++ b/docs/user/07-channels-zones-vfo.md
 @@ -504,6 +504,20 @@ A YSF channel comes from the radio (the VFO: in YSF, open **Channels**, **New ch
@@ -619,8 +619,8 @@ index 52705245..503f7e18 100644
 +  it is and how it moves ("Q1ABC 45 km/h 270°"). The course of a station that stands still is left out.
 +- A call without a position shows the call sign alone, and a station that says it has no position clears it.
 +- **Receive only** here: sending is the **Send in YSF calls** setting's.
-+- Host tested only: checked against the record this firmware sends, not yet on the air. A Yaesu radio may send its
-+  position in another form, which is not read.
++- Host tested only: checked against the record this firmware sends, not yet on the air. Another maker's radio may
++  send its position in another form, which is not read.
 +
  ### WIRES-X on YSF
  
