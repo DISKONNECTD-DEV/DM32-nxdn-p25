@@ -572,10 +572,10 @@ index f9144b84..984332e8 100644
  | `CONFIG_CONTACT_EDIT` | = `CHANNEL_EDIT` and `DMR` | the contact editor: a new contact from Find's Create contact or Save as contact in actions (`docs/spec/ui.md` 2.4). Needs `CONFIG_CHANNEL_EDIT` and `CONFIG_DMR`; without it contacts come only from a CPS |
  | `CONFIG_KEY_ASSIGN` | y | key assignment: Settings > Keys and the codeplug's quick-key slots say what the board's programmable keys do (`docs/spec/ui.md` 3.1) |
 diff --git a/docs/spec/p25.md b/docs/spec/p25.md
-index c2c43af7..847822fa 100644
+index c2c43af7..2aa556fc 100644
 --- a/docs/spec/p25.md
 +++ b/docs/spec/p25.md
-@@ -160,6 +160,81 @@ written either, and none was seen on the air from these radios.
+@@ -160,6 +160,82 @@ written either, and none was seen on the air from these radios.
  Off by default (`CONFIG_P25_GPS`, which needs `CONFIG_P25` and `CONFIG_DMR_GPS`): with it off nothing of it is built. `p25_lc_position_build` makes the word for
  tests and bench tools; the firmware does not call it.
  
@@ -611,6 +611,7 @@ index c2c43af7..847822fa 100644
 +| | |
 +|---|---|
 +| Confirmed | the two octets that mark the message, the place and the coding of the eight characters (a six-character name read back letter for letter), the padding, the period, the blank name. The check octets: the formula above was found from three names and their check octets and then held for four more, seven in all from two radios |
++| On a radio | a DM-32UV with this receive showed the name sent by a portable of that maker, on the air |
 +| Not known | why octet 0 is outside the check. Whether a receiver corrects errors with the parity or only detects them. What decides whether a radio sends the name message or the seven-octet one. Whether a name can be longer than eight characters, and what octet 1 would then be. Characters outside ASCII. Whether other models or firmware versions use the same message. Whether an encrypted call carries the low speed data encrypted |
 +
 +The check octets byte by byte, with `gmul` the multiplication in GF(256) reduced by 0x11D
@@ -657,7 +658,7 @@ index c2c43af7..847822fa 100644
  ## 5. Voice
  
  A voice frame is 88 bits (11 bytes): the IMBE vocoder's words u0 to u7 after the frame's FEC. On transmit, bit 87
-@@ -325,11 +400,12 @@ force (the settings while the engine is off), `rx_nac` and `talk` (`tx_dst`, `RA
+@@ -325,11 +401,12 @@ force (the settings while the engine is off), `rx_nac` and `talk` (`tx_dst`, `RA
  | Chips | the power, then "NAC 293" (`F7E`: any), where it fits |
  | Activity, a call coming in | "ID 3101234 > TG 7" or "ID … > Private to 5678" (the ID drops first when too wide, and is missing until the link control is read); "Encrypted: not played", "Other TG: not played". On a one-line activity area it takes the meter's place |
  | ... from a caller that said where it is (`CONFIG_P25_GPS`, 4.1) | the distance and bearing after it: "ID 3101234 > TG 7 12.3 km NE". Too wide: in place of where the call goes, "ID 3101234 12.3 km NE". Still too wide: the line above. Without a position of our own, the caller's coordinates in place of the range. A call that is not played shows why, not where |
@@ -672,7 +673,7 @@ index c2c43af7..847822fa 100644
  ### 7.5 Digital monitor
  
 diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
-index 934f91b7..f171b46b 100644
+index 934f91b7..55e8ac68 100644
 --- a/docs/user/07-channels-zones-vfo.md
 +++ b/docs/user/07-channels-zones-vfo.md
 @@ -376,6 +376,30 @@ takes the place of the talkgroup ("ID 3101234 12.3 km NE").
@@ -701,7 +702,7 @@ index 934f91b7..f171b46b 100644
 +  no name sent, or Show talker alias off, the contact's name alone.
 +- The format is one manufacturer's own and is not published. It was worked out from calls heard on the air,
 +  including the two check bytes that protect the name.
-+- Host tested only: not tried on a radio against such a call yet.
++- Checked on the air: a DM-32UV showed the name sent by such a portable.
 +
  ### P25 trunked channels
  
