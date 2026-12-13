@@ -600,3 +600,16 @@ diff --git a/tests/host/t3MsTest.c b/tests/host/t3MsTest.c
 +	test_capacity_plus();
  	test_hunt();
  	test_settle_crc_cc();
+diff --git a/boards/dm32/config.mk b/boards/dm32/config.mk
+--- a/boards/dm32/config.mk
++++ b/boards/dm32/config.mk
+@@ -55,3 +55,9 @@
+ # What the hardware can do but this radio's driver or glue doesn't yet (docs/build-config.md, "Unsupported, not
+ # written, unconfirmed"): off by default, and off in ci's maximal configuration too
+ BOARD_NOT_WRITTEN += AUDIO_PROBE	# no board.audio_tap yet
++
++# Full images need the same optimization for direct make builds, including
++# alternate D-STAR EQ and P25 Phase 2 configurations.
++ifeq ($(strip $(VARIANT)),)
++LTO ?= 1
++endif
