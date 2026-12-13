@@ -57,6 +57,9 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         subprocess.run(["node", "--test", str(tree / "tests/dpmr446.test.mjs")], check=True)
         for name in ("static/js/codeplug/protected-backup.js", "static/js/editor/protectedpart.js"):
             shutil.copyfile(editor_source / name, tree / name)
+        git("apply", "-C1", str(ASSETS / "p25-adp.patch"))
+        shutil.copyfile(ASSETS / "p25-adp.test.mjs", tree / "tests/p25-adp.test.mjs")
+        subprocess.run(["node", "--test", str(tree / "tests/p25-adp.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
         # The pinned editor predates the DM-36. Its offline catalog drives serial identification.
