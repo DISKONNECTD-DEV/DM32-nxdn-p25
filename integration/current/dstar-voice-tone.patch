@@ -12,7 +12,7 @@ index fbe72ca..a9dc9a9 100644
  	.volume = NULL,
  	.fm_squelch_l1_margin = 2,	// loosen level 1 within the close hysteresis
 diff --git a/core/dstar/ambe2400.c b/core/dstar/ambe2400.c
-index b6a5bb0..9186e66 100644
+index b6a5bb0..b36763b 100644
 --- a/core/dstar/ambe2400.c
 +++ b/core/dstar/ambe2400.c
 @@ -1,5 +1,6 @@
@@ -37,7 +37,30 @@ index b6a5bb0..9186e66 100644
  
  static const uint8_t positions[9][9] = {
  	{0,1,2,3,4,5,48},
-@@ -176,6 +185,8 @@ void dstar_ambe_reset(dstar_ambe_t *c)
+@@ -77,6 +86,13 @@ static unsigned band(uint32_t pitch, unsigned l)
+ 	return i < 8 ? i : 7;
+ }
+ 
++// AMBE's four voicing bits are ordered low to high frequency, MSB first.
++// Adjacent pairs of the eight bands share one bit. This replaces the 16 x 8 table.
++static unsigned voiced(unsigned code, unsigned freq_band)
++{
++	return (code >> (3u - freq_band / 2u)) & 1u;
++}
++
+ // Resample the last frame's log magnitudes and remove their mean.
+ static void predict(const dstar_ambe_history_t *h, unsigned n, int32_t *out)
+ {
+@@ -146,7 +162,7 @@ static void dequantize(dstar_ambe_history_t *h, const uint16_t *b, mbe_params_t
+ 	for (unsigned i = 0; i < n; i++) {
+ 		int32_t model = shape[i] + offset;
+ 		h->logm[i] = fxp_sat16(model);
+-		p->v[i] = voicing[b[1]][band(p->w0, i)];
++		p->v[i] = voiced(b[1], band(p->w0, i));
+ 		p->a[i] = fxp_sat16(model + VOICE_GAIN + (p->v[i] ? 0 : noise_gain[bi]));
+ 	}
+ }
+@@ -176,6 +192,8 @@ void dstar_ambe_reset(dstar_ambe_t *c)
  {
  	memset(&c->history, 0, sizeof(c->history));
  	mbe_est_init(&c->estimate);
@@ -46,7 +69,7 @@ index b6a5bb0..9186e66 100644
  	mbe_mem_t m = synth_mem(c);
  	mbe_synth_init(&m);
  }
-@@ -224,12 +235,42 @@ static unsigned pitch_code(int target)
+@@ -224,12 +242,42 @@ static unsigned pitch_code(int target)
  	return lo > 0 && target - period4[lo - 1] <= (int)period4[lo] - target ? lo - 1 : lo;
  }
  
@@ -89,6 +112,24 @@ index b6a5bb0..9186e66 100644
  	mbe_est_frame(&c->estimate, pcm, c->scratch, &e);
  	if (e.zero) {
  		b[0] = 124;
+@@ -259,7 +307,7 @@ void dstar_ambe_encode(dstar_ambe_t *c, const int16_t pcm[MBE_FRAME_LEN], uint8_
+ 		for (unsigned v = 0; v < 16; v++) {
+ 			unsigned miss = 0;
+ 			for (unsigned i = 0; i < n; i++)
+-				miss += (p->v[i] != voicing[v][band(p->w0, i)]) * (i < n / 2 ? 2u : 1u);
++				miss += (p->v[i] != voiced(v, band(p->w0, i))) * (i < n / 2 ? 2u : 1u);
+ 			if (miss < best) {
+ 				best = miss;
+ 				b[1] = v;
+@@ -276,7 +324,7 @@ void dstar_ambe_encode(dstar_ambe_t *c, const int16_t pcm[MBE_FRAME_LEN], uint8_
+ 		unsigned freq_band = band(p->w0, i);
+ 		if (p->a[i] != MBE_A_SILENT && freq_band > 2)
+ 			a += (int32_t)(freq_band - 2u) * (Q11 / 8);
+-		if (!voicing[b[1]][freq_band])
++		if (!voiced(b[1], freq_band))
+ 			a -= noise_gain[b[0]];
+ 		residual[i] = fxp_clamp(a, -8 * Q11, 14 * Q11) - residual[i];
+ 		sum += residual[i];
 diff --git a/core/dstar/ambe2400.h b/core/dstar/ambe2400.h
 index 26fe79a..9bcd67d 100644
 --- a/core/dstar/ambe2400.h
@@ -109,6 +150,36 @@ index 26fe79a..9bcd67d 100644
  } dstar_ambe_t;
  
  enum { DSTAR_VOICE_BAD = -1, DSTAR_VOICE_SILENCE, DSTAR_VOICE_OK };
+diff --git a/core/dstar/ambe2400_tables.h b/core/dstar/ambe2400_tables.h
+index 213a22a..2425974 100644
+--- a/core/dstar/ambe2400_tables.h
++++ b/core/dstar/ambe2400_tables.h
+@@ -42,25 +42,6 @@ static const uint8_t lengths[126] = {
+   56, 56, 56, 56, 56, 56
+ };
+ 
+-static const uint8_t voicing[16][8] = {
+-  {0, 0, 0, 0, 0, 0, 0, 0},
+-  {0, 0, 0, 0, 0, 0, 1, 1},
+-  {0, 0, 0, 0, 1, 1, 0, 0},
+-  {0, 0, 0, 0, 1, 1, 1, 1},
+-  {0, 0, 1, 1, 0, 0, 0, 0},
+-  {0, 0, 1, 1, 0, 0, 1, 1},
+-  {0, 0, 1, 1, 1, 1, 0, 0},
+-  {0, 0, 1, 1, 1, 1, 1, 1},
+-  {1, 1, 0, 0, 0, 0, 0, 0},
+-  {1, 1, 0, 0, 0, 0, 1, 1},
+-  {1, 1, 0, 0, 1, 1, 0, 0},
+-  {1, 1, 0, 0, 1, 1, 1, 1},
+-  {1, 1, 1, 1, 0, 0, 0, 0},
+-  {1, 1, 1, 1, 0, 0, 1, 1},
+-  {1, 1, 1, 1, 1, 1, 0, 0},
+-  {1, 1, 1, 1, 1, 1, 1, 1}
+-};
+-
+ static const uint8_t blocks[57][4] = {
+   {0, 0, 0, 0,},
+   {0, 0, 0, 0,},
 diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
 index 6b01cdc..593bcb8 100644
 --- a/core/dstar/radio_dstar.c
@@ -472,7 +543,7 @@ index 15dccdf..fe235d4 100644
  RCDSTAR := $(sort $(RCP25) $(wildcard $(CORE)/dstar/*.c) $(CORE)/aprs/aprs_fmt.c $(CORE)/ui/ui_svc_dstar.c)
  radioCoreTestDstar: $(RCDSTAR) $(wildcard $(CORE)/dstar/*.h) $(wildcard $(CORE)/radio/*.h)
 diff --git a/tests/host/dstarTxEqTest.c b/tests/host/dstarTxEqTest.c
-index 74ef740..31c14fa 100644
+index 74ef740..136e3d8 100644
 --- a/tests/host/dstarTxEqTest.c
 +++ b/tests/host/dstarTxEqTest.c
 @@ -1,11 +1,12 @@
@@ -537,7 +608,7 @@ index 74ef740..31c14fa 100644
  				int32_t y = (int32_t)out[i] * gain / 256;
  				CHECK(y >= INT16_MIN && y <= INT16_MAX);
  			}
-@@ -113,11 +128,72 @@ static void test_headroom(void)
+@@ -113,11 +128,99 @@ static void test_headroom(void)
  	CHECK(limited);
  }
  
@@ -558,6 +629,32 @@ index 74ef740..31c14fa 100644
 +	for (unsigned i = 0; i < BLOCK; i++) {
 +		unsigned n = (frame * BLOCK + i) % 64u;
 +		pcm[i] = (int16_t)lround(amplitude * exp(-(double)n / 6) * cos(2 * M_PI * n / 16));
++	}
++}
++
++// Reference AMBE table packed with band zero in the least significant bit.
++static void test_voicing_codes(void)
++{
++	static const uint8_t masks[] = {
++		0x00, 0xc0, 0x30, 0xf0, 0x0c, 0xcc, 0x3c, 0xfc,
++		0x03, 0xc3, 0x33, 0xf3, 0x0f, 0xcf, 0x3f, 0xff
++	};
++	for (unsigned code = 0; code < 16; code++) {
++		uint8_t bits[DSTAR_AMBE_BITS] = { 0 };
++		for (unsigned i = 0; i < 4; i++)
++			bits[38 + i] = (code >> (3u - i)) & 1u;
++		for (unsigned pitch = 0; pitch < 120; pitch++) {
++			for (unsigned i = 0; i < 6; i++)
++				bits[i] = (pitch >> (6u - i)) & 1u;
++			bits[48] = pitch & 1u;
++			dstar_ambe_history_t history = { 0 };
++			mbe_params_t p;
++			CHECK(dstar_ambe_unpack(&history, bits, &p) == DSTAR_VOICE_OK);
++			for (int i = 0; i < p.L; i++) {
++				unsigned band = ((p.w0 >> 12) * (i + 1u)) >> 16;
++				CHECK(p.v[i] == ((masks[code] >> (band < 8 ? band : 7)) & 1u));
++			}
++		}
 +	}
 +}
 +
@@ -606,6 +703,7 @@ index 74ef740..31c14fa 100644
  	test_normal_and_reset();
  	test_response();
  	test_headroom();
++	test_voicing_codes();
 +	test_voicing_gate();
  	printf("dstarTxEqTest: %u checks, %s\n", checks, failures ? "FAILED" : "PASSED");
  	return failures != 0;
