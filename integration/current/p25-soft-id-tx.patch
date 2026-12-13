@@ -350,7 +350,7 @@ index 40ce0ceb..4c5dfc1b 100644
  - An NXDN channel the same way: Mode "NXDN", then RAN and Rate in place of NAC, no Talkaround. Own ID over 65519 is
    refused ("NXDN IDs go up to 65519").
 diff --git a/docs/user/07-channels-zones-vfo.md b/docs/user/07-channels-zones-vfo.md
-index 55e8ac68..e08c5d06 100644
+index b61dcc01..52705245 100644
 --- a/docs/user/07-channels-zones-vfo.md
 +++ b/docs/user/07-channels-zones-vfo.md
 @@ -388,7 +388,7 @@ Some P25 radios send the name set in them inside the voice call, eight character
@@ -364,7 +364,7 @@ index 55e8ac68..e08c5d06 100644
  - The name is the caller's for that call. A call without one shows the ID as before, and so does a radio with no
 @@ -400,6 +400,18 @@ Some P25 radios send the name set in them inside the voice call, eight character
    including the two check bytes that protect the name.
- - Checked on the air: a DM-32UV showed the name sent by such a portable.
+ - Checked on the air: a radio running this firmware showed the name sent by such a portable.
  
 +**Sending your name.** On a stored P25 channel, open its settings and set **Talker alias** to On, then hold **OK**
 +to save. Each call you make on that channel then carries your radio name, the same one DMR sends as talker alias
@@ -376,7 +376,7 @@ index 55e8ac68..e08c5d06 100644
 +- Encrypted calls never carry it.
 +- In the codeplug it is the channel's talker alias setting for timeslot 1; P25 has no timeslots, so that is the one
 +  it uses.
-+- Checked on the air: such a portable showed the name a DM-32UV sent, through a repeater.
++- Checked on the air: such a portable showed the name this firmware sent, through a repeater.
 +
  ### P25 trunked channels
  
