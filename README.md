@@ -93,11 +93,15 @@ para compensar voces fuertes y débiles en DMR, P25, NXDN, YSF, M17 y D-STAR. El
 
 ### Tono de transmisión D-STAR y tema negro/naranja
 
-En **Settings → Talk & listen → D-STAR TX tone**, **Normal** conserva el sonido anterior,
-**Low cut** reduce los graves y **Bright** ofrece una reducción mayor para dar más presencia a la voz.
-El ajuste se guarda y se aplica desde la siguiente transmisión D-STAR. La ganancia del micrófono
-sigue controlando el nivel. Para comparar con un Icom, empieza con **Low cut** y mantén el mismo
-nivel de micrófono durante la comparación. La mejora acústica requiere una prueba con el receptor real.
+En **Settings → Talk & listen → D-STAR TX tone**, **Treble (Agudos)** reduce los graves profundos y
+realza la voz. Es el nuevo ajuste inicial. Si antes tenías **Normal**, selecciona **Normal** de nuevo
+para desactivar la ecualización. **Low cut** y **Bright** conservan su ajuste. El cambio se guarda y
+se aplica en la siguiente pulsación de PTT.
+
+Adaptación del [audio D-STAR de Jeff Gustafson (jeffgus)](https://github.com/jeffgus/DM32-nxdn-p25/releases/tag/v2026.12.13-b50da3a8).
+El preamplificador digital de D-STAR usa +30 dB con limitador de picos. **Mic gain** sigue ajustando el nivel.
+El codificador realza los armónicos de la voz cuando distingue el habla del ruido de fondo.
+La calidad de este cambio queda pendiente de escucha en un receptor físico.
 
 En **Settings → Display → Theme → Night Shift Green** (en español, **Noche (verde)**),
 el texto y los indicadores aparecen en verde sobre negro. Al cambiar de tema se recuperan
@@ -107,11 +111,9 @@ En **Settings → Display → Theme → Black/orange**, la pantalla usa fondo ne
 naranja, incluidos los menús. El tema funciona con los estilos de pantalla existentes y conserva
 los colores personalizados para cuando selecciones otro tema.
 
-**English.** **Settings → Talk & listen → D-STAR TX tone** offers **Normal** (the existing sound),
-**Low cut**, and **Bright**. The two new presets reduce bass before the D-STAR encoder; microphone
-gain still controls level. The setting is saved and takes effect on the next transmission. Start
-with **Low cut** and compare on the receiving Icom at the same microphone gain. Actual sound quality
-still needs an on-radio comparison. Select **Settings → Display → Theme → Black/orange** for orange
+**English.** **Settings → Talk & listen → D-STAR TX tone** defaults to **Treble**. Select **Normal**
+again after updating to bypass the tone filter. **Low cut** and **Bright** keep their previous responses.
+All four settings use the new D-STAR preamp and block peak limiter. Select **Settings → Display → Theme → Black/orange** for orange
 text and numbers on a black background across Home and the menus.
 
 ### Copiar ajustes entre dos DM-32UV
