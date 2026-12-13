@@ -574,6 +574,9 @@ def main():
 	# A P25 caller's position from the manufacturer-specific link control word (MFID 0x90), shown on Home with
 	# distance and bearing; CONFIG_P25_GPS, off by default (docs/spec/p25.md 4.1)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-caller-position.patch', cwd=tree)
+	# A P25 caller's name from the low speed data (the message some radios repeat there, checked by its two
+	# Reed-Solomon octets), shown on Home; CONFIG_P25_ALIAS, off by default (docs/spec/p25.md 4.2)
+	run('git', 'apply', '--binary', PATCH_DIR / 'p25-soft-id.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
