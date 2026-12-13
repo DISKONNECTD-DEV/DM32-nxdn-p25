@@ -81,14 +81,10 @@ diff --git a/docs/spec/hardware-dm32.md b/docs/spec/hardware-dm32.md
 diff --git a/hal/hal_radio.h b/hal/hal_radio.h
 --- a/hal/hal_radio.h
 +++ b/hal/hal_radio.h
-@@ -27,6 +27,7 @@
- 	uint8_t noise;		// chip noise reading, larger = more noise (1 dB units where the chip allows); UINT8_MAX when it can't hear
+@@ -28,2 +28,3 @@
  	bool carrier;		// the chip's own squelch says carrier (if it has one)
- 	bool tone_ok;		// the RX sub-audio tone or code matches (true when none is set)
 +	bool dcs_turnoff;	// confirmed 134.4 Hz DCS tail, separate from ordinary code loss
- } radio_status_t;
- 
- typedef struct {
+ 	bool tone_ok;		// the RX sub-audio tone or code matches (true when none is set)
 diff --git a/tests/host/fd6818Test.c b/tests/host/fd6818Test.c
 --- a/tests/host/fd6818Test.c
 +++ b/tests/host/fd6818Test.c
