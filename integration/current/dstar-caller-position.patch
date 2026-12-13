@@ -151,7 +151,7 @@ index 4d3c314a..248d923f 100644
 +
  #endif
 diff --git a/core/dstar/radio_dstar.c b/core/dstar/radio_dstar.c
-index 593bcb85..bb086e34 100644
+index 593bcb85..4da9a9b5 100644
 --- a/core/dstar/radio_dstar.c
 +++ b/core/dstar/radio_dstar.c
 @@ -2,6 +2,7 @@
@@ -283,32 +283,33 @@ index 593bcb85..bb086e34 100644
  	}
 +#if CONFIG_DSTAR_GPS
 +	// (the caller's position: the radio core's, radio_dstar_heard)
-+	memcpy(&v.pos_valid, &view->pos_valid, sizeof v - offsetof(radio_dstar_view_t, pos_valid));
++	v.pos = view->pos;
 +#endif
  	bool changed = memcmp(view, &v, sizeof(v)) != 0;
  	*view = v;
  	return changed;
 diff --git a/core/dstar/radio_dstar.h b/core/dstar/radio_dstar.h
-index d334efb1..964f98f0 100644
+index d334efb1..244fe8a4 100644
 --- a/core/dstar/radio_dstar.h
 +++ b/core/dstar/radio_dstar.h
-@@ -11,6 +11,15 @@
+@@ -7,10 +7,16 @@
+ #include "codeplug/codeplug.h"
+ #include "radio/radio_air.h"
+ #include "dv_frame.h"
++#include "radio/radio_heard.h"
+ 
  typedef struct {
  	char source[9], destination[9], message[DSTAR_MESSAGE_CHARS + 1];
  	bool rx, played;
 +#if CONFIG_DSTAR_GPS
-+	// Where the caller heard now or last is, when its slow data said (radio_dstar_heard; docs/spec/position.md 8),
-+	// in 1e-7 degree, and with our own position known (pos_range) how far and which way from us. Speed (km/h), course
-+	// (0 to 359) and altitude (meters): 0xFFFF, 0xFFFF and INT32_MIN where not said. The radio core fills them
-+	bool pos_valid, pos_range;
-+	int32_t pos_lat, pos_lon, pos_alt_m;
-+	uint32_t pos_dist_m;
-+	uint16_t pos_bearing, pos_speed_kmh, pos_course;
++	// Where the caller heard now or last is, when its slow data said (radio_dstar_heard; docs/spec/position.md 8).
++	// The radio core fills it
++	radio_heard_pos_t pos;
 +#endif
  } radio_dstar_view_t;
  
  typedef struct {
-@@ -33,6 +42,12 @@ void radio_dstar_begin(void);
+@@ -33,6 +39,12 @@ void radio_dstar_begin(void);
  bool radio_dstar_set_tx_route(const channel_t *channel, uint16_t number);
  void radio_dstar_end(void);
  bool radio_dstar_poll(radio_dstar_view_t *view);
@@ -321,44 +322,86 @@ index d334efb1..964f98f0 100644
  extern const radio_air_ops_t radio_dstar_air;
  
  #endif
+diff --git a/core/radio/radio_heard.h b/core/radio/radio_heard.h
+new file mode 100644
+index 00000000..0f0abf6e
+--- /dev/null
++++ b/core/radio/radio_heard.h
+@@ -0,0 +1,25 @@
++// SPDX-License-Identifier: MIT
++// Copyright (c) 2026 The RadioFoundry Authors
++// Where the caller heard now or last says it is, for the modes whose voice carries a position (D-STAR;
++// docs/spec/position.md 8). The mode's glue reports it, the radio core fills this in its view, Home shows it
++#ifndef RADIO_HEARD_H
++#define RADIO_HEARD_H
++
++#include <stdbool.h>
++#include <stdint.h>
++
++#define RADIO_HEARD_NONE	0xFFFFu		// speed_kmh, course: not said
++#define RADIO_HEARD_NO_ALT	INT32_MIN	// alt_m: not said
++
++typedef struct {
++	bool valid;		// the caller said where it is (and has not said it lost its fix since)
++	bool range;		// dist_m and bearing hold: our own position was known
++	int32_t lat, lon;	// 1e-7 degree, north and east positive
++	int32_t alt_m;		// meters, RADIO_HEARD_NO_ALT
++	uint32_t dist_m;	// how far from us
++	uint16_t bearing;	// which way from us, degrees from north
++	uint16_t speed_kmh;	// RADIO_HEARD_NONE
++	uint16_t course;	// 0 to 359, RADIO_HEARD_NONE
++} radio_heard_pos_t;
++
++#endif
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index e46018ee..6ad0a993 100644
+index e46018ee..b7868274 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
-@@ -7772,12 +7772,50 @@ static bool air_running(void)
+@@ -7772,12 +7772,61 @@ static bool air_running(void)
  	return on;
  }
  
 +#if CONFIG_DSTAR_GPS
-+// The D-STAR caller's position (docs/spec/position.md 8) into the view, with how far and which way once per place and
-+// own position. True when it changed
-+static bool dstar_heard_poll(radio_dstar_view_t *d)
++// The caller's position as its mode's glue reported it (docs/spec/position.md 8) into the view, with how far and
++// which way once per place and own position. True when it changed
++static bool heard_poll(radio_heard_pos_t *p, bool valid, int32_t lat, int32_t lon, uint16_t speed_kmh, uint16_t course,
++		       int32_t alt_m)
 +{
-+	int32_t lat = 0, lon = 0, alt_m;
-+	uint16_t speed_kmh, course;
-+	bool valid = radio_dstar_heard(&lat, &lon, &speed_kmh, &course, &alt_m), updated = false;
++	bool updated = false;
 +
-+	if (valid != d->pos_valid || lat != d->pos_lat || lon != d->pos_lon) {
-+		d->pos_valid = valid;
-+		d->pos_range = false;
-+		d->pos_lat = lat;
-+		d->pos_lon = lon;
++	if (valid != p->valid || lat != p->lat || lon != p->lon) {
++		p->valid = valid;
++		p->range = false;
++		p->lat = lat;
++		p->lon = lon;
 +		updated = true;
 +	}
-+	if (speed_kmh != d->pos_speed_kmh || course != d->pos_course || alt_m != d->pos_alt_m) {
-+		d->pos_speed_kmh = speed_kmh;
-+		d->pos_course = course;
-+		d->pos_alt_m = alt_m;
++	if (speed_kmh != p->speed_kmh || course != p->course || alt_m != p->alt_m) {
++		p->speed_kmh = speed_kmh;
++		p->course = course;
++		p->alt_m = alt_m;
 +		updated = true;
 +	}
 +	uint32_t err_m;
 +	bool send;
-+	if (valid && !d->pos_range && own_position(&lat, &lon, &err_m, &send, hal_millis())) {
-+		d->pos_range = true;
-+		dmr_gps_range(lat, lon, d->pos_lat, d->pos_lon, &d->pos_dist_m, &d->pos_bearing);
++	if (valid && !p->range && own_position(&lat, &lon, &err_m, &send, hal_millis())) {
++		p->range = true;
++		dmr_gps_range(lat, lon, p->lat, p->lon, &p->dist_m, &p->bearing);
 +		updated = true;
 +	}
 +	return updated;
++}
++#endif
++
++#if CONFIG_DSTAR_GPS
++// The D-STAR caller's position (docs/spec/position.md 8) into the view. True when it changed
++static bool dstar_heard_poll(radio_dstar_view_t *d)
++{
++	int32_t lat = 0, lon = 0, alt_m;
++	uint16_t speed_kmh, course;
++	bool valid = radio_dstar_heard(&lat, &lon, &speed_kmh, &course, &alt_m);
++
++	return heard_poll(&d->pos, valid, lat, lon, speed_kmh, course, alt_m);
 +}
 +#endif
 +
@@ -379,7 +422,7 @@ index e46018ee..6ad0a993 100644
  #if CONFIG_M17
  	if (m17_now(sm)) {
 diff --git a/core/ui/ui_screens.c b/core/ui/ui_screens.c
-index 270b5749..8332361b 100644
+index 270b5749..af7b43ff 100644
 --- a/core/ui/ui_screens.c
 +++ b/core/ui/ui_screens.c
 @@ -2140,6 +2140,85 @@ static void draw_p25_trunk(const radio_view_t *v, const ui_state_t *s, int y)
@@ -387,79 +430,79 @@ index 270b5749..8332361b 100644
  #endif
  
 +#if CONFIG_DSTAR_GPS
-+// How a station moves and how high it is: "45 km/h 270\x83 1250 m". speed_kmh and course 0xFFFF and alt_m INT32_MIN
-+// where not known: those are left out, and so is the course of a station that stands still
++// How a station moves and how high it is: "45 km/h 270\x83 1250 m". speed_kmh and course RADIO_HEARD_NONE and alt_m
++// RADIO_HEARD_NO_ALT where not known: those are left out, and so is the course of a station that stands still
 +static void sb_motion(sbuf_t *b, uint16_t speed_kmh, uint16_t course, int32_t alt_m)
 +{
-+	if (speed_kmh != 0xFFFFu) {
++	if (speed_kmh != RADIO_HEARD_NONE) {
 +		sb_u32(b, speed_kmh, 1);
 +		sb_str(b, " km/h");
-+		if (speed_kmh != 0 && course != 0xFFFFu) {
++		if (speed_kmh != 0 && course != RADIO_HEARD_NONE) {
 +			sb_chr(b, ' ');
 +			sb_u32(b, course, 1);
 +			sb_str(b, GLYPH_DEGREE);
 +		}
-+		if (alt_m != INT32_MIN)
++		if (alt_m != RADIO_HEARD_NO_ALT)
 +			sb_chr(b, ' ');
 +	}
-+	if (alt_m != INT32_MIN) {
++	if (alt_m != RADIO_HEARD_NO_ALT) {
 +		sb_i32(b, alt_m);
 +		sb_str(b, " m");
 +	}
 +}
 +
-+// A D-STAR caller's chip text when its slow data said where it is (docs/spec/position.md 8): the caller, then how
-+// far away and which way ("N0CALL 12.3 km NE"; the place itself without a position of our own). When it also said
-+// how it moves or how high it is, that takes turns with it, HEARD_FORM_MS each ("N0CALL 45 km/h 270\x83 1250 m").
-+// A line too narrow for that leaves the caller out of it, then shows the speed with the course and the altitude in a
-+// turn each. Returns the text for room pixels in buf, or false: the caller alone
++// A caller's text when it said where it is (radio_heard_pos_t; docs/spec/position.md 8): the caller, then how far away
++// and which way ("N0CALL 12.3 km NE"; the place itself without a position of our own). When it also said how it moves
++// or how high it is, that takes turns with it, HEARD_FORM_MS each ("N0CALL 45 km/h 270\x83 1250 m"). A line too
++// narrow for that leaves the caller out of it, then shows the speed with the course and the altitude in a turn each.
++// Returns the text for room pixels in buf, or false: the caller alone
 +#define HEARD_FORM_MS	3000u
 +// The motion with the caller before it, or without where that is too wide. True: buf fits room
-+static bool dstar_motion_fit(const radio_dstar_view_t *d, uint16_t speed_kmh, int32_t alt_m, const font_t *f, int room,
-+			     char *buf, size_t len)
++static bool heard_motion_fit(const char *caller, const radio_heard_pos_t *p, uint16_t speed_kmh, int32_t alt_m,
++			     const font_t *f, int room, char *buf, size_t len)
 +{
 +	sbuf_t b;
 +
 +	for (int named = 1; named >= 0; named--) {
 +		sb_init(&b, buf, len);
 +		if (named) {
-+			sb_str(&b, d->source);
++			sb_str(&b, caller);
 +			sb_chr(&b, ' ');
 +		}
-+		sb_motion(&b, speed_kmh, d->pos_course, alt_m);
++		sb_motion(&b, speed_kmh, p->course, alt_m);
 +		if (gfx_text_width(f, buf) <= room)
 +			return true;
 +	}
 +	return false;
 +}
 +
-+static bool dstar_heard_text(const radio_dstar_view_t *d, uint32_t now_ms, const font_t *f, int room, char *buf,
-+			     size_t len)
++static bool heard_text(const char *caller, const radio_heard_pos_t *p, uint32_t now_ms, const font_t *f, int room,
++		       char *buf, size_t len)
 +{
-+	bool speed = d->pos_speed_kmh != 0xFFFFu, alt = d->pos_alt_m != INT32_MIN;
++	bool speed = p->speed_kmh != RADIO_HEARD_NONE, alt = p->alt_m != RADIO_HEARD_NO_ALT;
 +	uint32_t turn = now_ms / HEARD_FORM_MS;
 +	sbuf_t b;
 +
 +	if (!speed && !alt) {
 +		// (no motion said: the place alone)
-+	} else if (dstar_motion_fit(d, d->pos_speed_kmh, d->pos_alt_m, f, room, buf, len)) {
++	} else if (heard_motion_fit(caller, p, p->speed_kmh, p->alt_m, f, room, buf, len)) {
 +		if (turn % 2u != 0)
 +			return true;
 +	} else if (speed && alt && turn % 3u != 0) {
 +		// Too wide for both: the speed and course a turn, the altitude a turn
-+		if (dstar_motion_fit(d, turn % 3u == 1u ? d->pos_speed_kmh : 0xFFFFu,
-+				     turn % 3u == 1u ? INT32_MIN : d->pos_alt_m, f, room, buf, len))
++		if (heard_motion_fit(caller, p, turn % 3u == 1u ? p->speed_kmh : RADIO_HEARD_NONE,
++				     turn % 3u == 1u ? RADIO_HEARD_NO_ALT : p->alt_m, f, room, buf, len))
 +			return true;
 +	}
 +	sb_init(&b, buf, len);
-+	sb_str(&b, d->source);
++	sb_str(&b, caller);
 +	sb_chr(&b, ' ');
-+	if (d->pos_range) {
-+		sb_range(&b, d->pos_dist_m, d->pos_bearing);
++	if (p->range) {
++		sb_range(&b, p->dist_m, p->bearing);
 +	} else {
-+		sb_degrees(&b, d->pos_lat);
++		sb_degrees(&b, p->lat);
 +		sb_chr(&b, ' ');
-+		sb_degrees(&b, d->pos_lon);
++		sb_degrees(&b, p->lon);
 +	}
 +	return gfx_text_width(f, buf) <= room;
 +}
@@ -468,12 +511,13 @@ index 270b5749..8332361b 100644
  static void draw_chips(const radio_view_t *v, const ui_state_t *s)
  {
  	const ui_layout_t *L = &ui_layout;
-@@ -2237,6 +2316,12 @@ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
+@@ -2237,6 +2316,13 @@ static void draw_chips(const radio_view_t *v, const ui_state_t *s)
  #if CONFIG_DSTAR
  	if (v->ch.mode == RADIO_MODE_DSTAR) {
  		x = gfx_text(f, x, y, ui_power_name(v->power, v->ch.tx_hz), pw_temp ? ui_col.warn : ui_col.fg) + f->w;
 +#if CONFIG_DSTAR_GPS
-+		if (v->dstar.source[0] && v->dstar.pos_valid && dstar_heard_text(&v->dstar, s->now_ms, f, w - x, buf, sizeof buf)) {
++		if (v->dstar.source[0] && v->dstar.pos.valid &&
++		    heard_text(v->dstar.source, &v->dstar.pos, s->now_ms, f, w - x, buf, sizeof buf)) {
 +			gfx_text(f, x, y, buf, ui_col.fg);
 +			return;
 +		}
@@ -494,7 +538,7 @@ index 3abd7626..f3c7da93 100644
  | `CONFIG_ZONE_EDIT` | = `CHANNEL_EDIT` | the zone editor in a zone's list: add, move, copy here and remove channels; rename, copy and delete zones (`docs/spec/ui.md` 2.2). Needs `CONFIG_CHANNEL_EDIT`; without it a zone's list only goes to its channels |
  | `CONFIG_CONTACT_EDIT` | = `CHANNEL_EDIT` and `DMR` | the contact editor: a new contact from Find's Create contact or Save as contact in actions (`docs/spec/ui.md` 2.4). Needs `CONFIG_CHANNEL_EDIT` and `CONFIG_DMR`; without it contacts come only from a CPS |
 diff --git a/docs/spec/position.md b/docs/spec/position.md
-index f6b694de..80278110 100644
+index f6b694de..c0ae7ce6 100644
 --- a/docs/spec/position.md
 +++ b/docs/spec/position.md
 @@ -18,6 +18,7 @@ the UI in `core/ui/ui_position.c` and Settings > Location, the debug link in `co
@@ -516,8 +560,8 @@ index f6b694de..80278110 100644
 +Home with its speed, course and altitude. The reading is the D-STAR code's own: `core/dstar/dv_stream.c` assembles
 +the slow data's lines and `dv_data.c` checks and reads them. What this switch adds: `dstar_position_parse_extra`
 +(`dv_data.c`: the speed, course and altitude a line says), `radio_dstar_heard` (`radio_dstar.c`: the position of the
-+call heard now or last), the view's `pos_*` fields and the radio core's `dstar_heard_poll` (`radio_sm.c`: the
-+distance and bearing), and the Home row. Receive only.
++call heard now or last), the view's `pos` (`radio_heard_pos_t`, `core/radio/radio_heard.h`), the radio core's
++`heard_poll` (`radio_sm.c`: the distance and bearing) and the Home row (`heard_text`, `ui_screens.c`). Receive only.
 +
 +Source: JARL, "Digitalization Technology Standard for Amateur Radio, D-STAR", version 6.0a (January 2019), chapter 6.
 +
@@ -530,7 +574,7 @@ index f6b694de..80278110 100644
 +| Course, speed, altitude, NMEA | RMC's speed (knots) and course, GGA's altitude (meters). An empty field: not said. Each sentence keeps what the call's other sentence said; a D-PRS line replaces all three |
 +| A call | starts with no position. The last call heard keeps its own until the next call |
 +| Handover | the modem task writes the call's values under an odd/even counter (`pos_seq`); `radio_dstar_heard` on the radio task copies them when the counter is even and unchanged across the read |
-+| Range | `dmr_gps_range` from our own position (`position_now`), once per place and own position (`pos_range`). Without a position of our own: the place, no range |
++| Range | `dmr_gps_range` from our own position (`position_now`), once per place and own position (`pos.range`). Without a position of our own: the place, no range |
 +| Shown | Home, on the row of the transmit power and the caller: "N0CALL 12.3 km NE", or the coordinates when the radio has no position of its own. Too wide for the row: the caller alone. When the caller also said how it moves or how high it is, that takes turns with it every 3 s ("N0CALL 45 km/h 270° 1250 m"); a row too narrow for that leaves the caller out of it, then shows the speed with the course and the altitude in a turn each. The course of a station that stands still is left out |
 +
 +Memory: the caller's values are part of the D-STAR state, which is in the vocoder's lent window where a platform has
@@ -745,7 +789,7 @@ index 00000000..47d99397
 +	return failures ? 1 : 0;
 +}
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 27893f72..792d5946 100644
+index 27893f72..a95d31f5 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
 @@ -15591,6 +15591,98 @@ static void test_p25_alias_tx(void)
@@ -801,7 +845,7 @@ index 27893f72..792d5946 100644
 +	start();
 +	req(RREQ_ZONE_POS, 2);
 +	run(100);
-+	CHECK(sm.view.ch.mode == RADIO_MODE_DSTAR && radio_dstar_running() && !sm.view.dstar.pos_valid);
++	CHECK(sm.view.ch.mode == RADIO_MODE_DSTAR && radio_dstar_running() && !sm.view.dstar.pos.valid);
 +	CHECK(dstar_engine_open(&far, &fake_air1, &hooks, NULL));
 +	sm.set.talk_permit = false;
 +	aud.feed = aud.feed_signal = true;
@@ -810,31 +854,31 @@ index 27893f72..792d5946 100644
 +	// The far station says where it is, 48 13.800 N 11 40.500 E, heading east at 19 knots: 17 km north-east of
 +	// our fixed position. 19 knots is 35 km/h; the line has no altitude
 +	dstar_pos_call(&far, &from, "N0CALL", "!4813.80N/01140.50E[090/019", false);
-+	CHECK(!strcmp(sm.view.dstar.source, "N0CALL") && sm.view.dstar.pos_valid && sm.view.dstar.pos_range);
-+	CHECK(labs((long)sm.view.dstar.pos_lat - 482300000) < 1700 && labs((long)sm.view.dstar.pos_lon - 116750000) < 1700);
-+	CHECK(sm.view.dstar.pos_dist_m > 16500 && sm.view.dstar.pos_dist_m < 17500 && sm.view.dstar.pos_bearing > 40 &&
-+	      sm.view.dstar.pos_bearing < 48);		// (the last call heard stays)
-+	CHECK(sm.view.dstar.pos_speed_kmh == 35 && sm.view.dstar.pos_course == 90 && sm.view.dstar.pos_alt_m == INT32_MIN);
++	CHECK(!strcmp(sm.view.dstar.source, "N0CALL") && sm.view.dstar.pos.valid && sm.view.dstar.pos.range);
++	CHECK(labs((long)sm.view.dstar.pos.lat - 482300000) < 1700 && labs((long)sm.view.dstar.pos.lon - 116750000) < 1700);
++	CHECK(sm.view.dstar.pos.dist_m > 16500 && sm.view.dstar.pos.dist_m < 17500 && sm.view.dstar.pos.bearing > 40 &&
++	      sm.view.dstar.pos.bearing < 48);		// (the last call heard stays)
++	CHECK(sm.view.dstar.pos.speed_kmh == 35 && sm.view.dstar.pos.course == 90 && sm.view.dstar.pos.alt_m == INT32_MIN);
 +	// A line that says neither: the position as it was, no speed or course
 +	dstar_pos_call(&far, &from, "N0CALL", "!4813.80N/01140.50E[", false);
-+	CHECK(sm.view.dstar.pos_valid && sm.view.dstar.pos_range && sm.view.dstar.pos_speed_kmh == 0xFFFFu &&
-+	      sm.view.dstar.pos_course == 0xFFFFu);
++	CHECK(sm.view.dstar.pos.valid && sm.view.dstar.pos.range && sm.view.dstar.pos.speed_kmh == 0xFFFFu &&
++	      sm.view.dstar.pos.course == 0xFFFFu);
 +	// A call that says nothing: the position goes with the call before
 +	dstar_pos_call(&far, &from, "N0CALL", NULL, false);
-+	CHECK(!sm.view.dstar.pos_valid);
++	CHECK(!sm.view.dstar.pos.valid);
 +	// Another station's line in the caller's stream (a gateway can send those): not the caller's position
 +	dstar_pos_call(&far, &from, "Q1ABC", "!4142.88N/07243.63W[", false);
-+	CHECK(!sm.view.dstar.pos_valid);
++	CHECK(!sm.view.dstar.pos.valid);
 +	// A line whose CRC does not hold
 +	dstar_pos_call(&far, &from, "N0CALL", "!4813.80N/01140.50E[", true);
-+	CHECK(!sm.view.dstar.pos_valid);
++	CHECK(!sm.view.dstar.pos.valid);
 +	// Without a position of our own there is a place and no range
 +	position_cfg_t pc;
 +	position_get_cfg(&pc);
 +	pc.fix_lat = pc.fix_lon = 0;
 +	position_set_cfg(&pc, now);
 +	dstar_pos_call(&far, &from, "N0CALL", "!4813.80N/01140.50E[", false);
-+	CHECK(sm.view.dstar.pos_valid && !sm.view.dstar.pos_range && labs((long)sm.view.dstar.pos_lat - 482300000) < 1700);
++	CHECK(sm.view.dstar.pos.valid && !sm.view.dstar.pos.range && labs((long)sm.view.dstar.pos.lat - 482300000) < 1700);
 +	dstar_engine_close(&far);
 +	req(RREQ_ZONE_POS, 0);
 +	run(100);
@@ -858,7 +902,7 @@ index 27893f72..792d5946 100644
  	test_p25_position();
  	test_p25_alias();
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index 373c63ff..9d49a3ae 100644
+index 373c63ff..cf2444d6 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
 @@ -34,6 +34,9 @@
@@ -886,15 +930,15 @@ index 373c63ff..9d49a3ae 100644
 +		}
 +		str_copy(view.dstar.source, sizeof view.dstar.source, call);
 +		view.dstar.rx = view.dstar.played = true;
-+		view.dstar.pos_valid = true;
-+		view.dstar.pos_range = f[0][0] != 'p';
-+		view.dstar.pos_lat = 481173000;
-+		view.dstar.pos_lon = -1151666670;
-+		view.dstar.pos_dist_m = (uint32_t)strtoul(f[0], NULL, 10);
-+		view.dstar.pos_bearing = (uint16_t)strtoul(f[1], NULL, 10);
-+		view.dstar.pos_speed_kmh = f[2][0] == 'x' ? 0xFFFFu : (uint16_t)strtoul(f[2], NULL, 10);
-+		view.dstar.pos_course = f[3][0] == 'x' ? 0xFFFFu : (uint16_t)strtoul(f[3], NULL, 10);
-+		view.dstar.pos_alt_m = f[4][0] == 'x' ? INT32_MIN : (int32_t)strtol(f[4], NULL, 10);
++		view.dstar.pos.valid = true;
++		view.dstar.pos.range = f[0][0] != 'p';
++		view.dstar.pos.lat = 481173000;
++		view.dstar.pos.lon = -1151666670;
++		view.dstar.pos.dist_m = (uint32_t)strtoul(f[0], NULL, 10);
++		view.dstar.pos.bearing = (uint16_t)strtoul(f[1], NULL, 10);
++		view.dstar.pos.speed_kmh = f[2][0] == 'x' ? 0xFFFFu : (uint16_t)strtoul(f[2], NULL, 10);
++		view.dstar.pos.course = f[3][0] == 'x' ? 0xFFFFu : (uint16_t)strtoul(f[3], NULL, 10);
++		view.dstar.pos.alt_m = f[4][0] == 'x' ? INT32_MIN : (int32_t)strtol(f[4], NULL, 10);
 +		view.state = RS_RX;
 +		changed();
 +		advance(100);
