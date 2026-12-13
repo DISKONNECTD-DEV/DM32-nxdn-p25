@@ -619,6 +619,7 @@ def main():
 	if args.weak_uhf_rx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'upper-uhf-headroom.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'fd6818-dcs-turnoff.patch', cwd=tree)
+	run('git', 'apply', '--binary', PATCH_DIR / 'dm32-airband-unmute.patch', cwd=tree)
 	# Optional overlays are independent of the shipped presets. Keep explicit selections
 	# and fail the build on overflow rather than switching off an existing mode.
 	if 'saver' in extra:
