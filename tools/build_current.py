@@ -491,7 +491,8 @@ def main():
 	                help='dedicated build directory (must be empty on first use)')
 	ap.add_argument('--cross', default=os.environ.get('CROSS', str(ROOT / 'toolchain/bin/csky-elf-')))
 	ap.add_argument('--extension', action='append', default=[], choices=(
-		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'networks', 'repeaters'),
+		'units', 'saver', 'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'caller-details', 'networks',
+		'repeaters'),
 		help='opt-in feature for a custom image, repeatable within the same family')
 	ap.add_argument('--lto', action='store_true', help='enable link-time optimization for the firmware image')
 	ap.add_argument('--jobs', type=int, default=min(os.cpu_count() or 2, 8))
@@ -557,7 +558,7 @@ def main():
 	if default_lang != 'en':
 		languages.add(LANGUAGES[default_lang])
 	extra = set(args.extension)
-	caller = extra & {'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps'}
+	caller = extra & {'p25-gps', 'p25-alias', 'dstar-gps', 'ysf-gps', 'm17-gps', 'caller-details'}
 	directory = extra & {'networks', 'repeaters'}
 	if sum((bool(caller), bool(directory), 'units' in extra)) > 1:
 		ap.error('caller metadata, networks/repeaters and display units use separate source overlays')
@@ -628,6 +629,9 @@ def main():
 		for patch in ('p25-caller-position.patch', 'p25-soft-id.patch', 'p25-soft-id-tx.patch',
 		              'dstar-caller-position.patch', 'ysf-caller-position.patch', 'm17-caller-position.patch'):
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
+		# Tools > Caller details (CONFIG_CALLER_DETAILS): the last station heard in any mode, with what the caller
+		# switches chosen read of it
+		run('git', 'apply', '--binary', PATCH_DIR / 'caller-details.patch', cwd=tree)
 	if directory:
 		for patch in ('repeater-networks.patch', 'repeater-list.patch'):
 			run('git', 'apply', '--binary', PATCH_DIR / patch, cwd=tree)
@@ -681,6 +685,9 @@ def main():
 	if 'repeaters' in extra:
 		options['REPEATER_LIST'] = 'y'
 	lto_options = ('LTO=1',) if args.lto else ()
+	# The board registry first, by itself: its rule reads every board's switches, and a CONFIG_ value below that another
+	# board can't take (CONFIG_M17_GPS=y on a board without M17) would stop it
+	run('make', 'BOARD=dm32', 'CROSS=' + args.cross, 'registry', cwd=tree)
 	run('make', '-j%d' % args.jobs, 'BOARD=dm32', 'CROSS=' + args.cross, 'GITVERSION=' + version,
 	    'GITDIRTY=', 'RFOUNDRY_GIT_TIME=' + git_time, 'RFOUNDRY_PRESET=' + preset, *variant, *bench_options, *lto_options,
 	    *(f'CONFIG_{name}={value}' for name, value in options.items()), *dstar_options, *p25_phase2_options, 'all', 'stack-check', cwd=tree)
