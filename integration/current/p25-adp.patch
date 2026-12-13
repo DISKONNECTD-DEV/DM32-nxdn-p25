@@ -667,7 +667,7 @@ diff --git a/site/static/js/editor/views.js b/site/static/js/editor/views.js
 +				if (token === "p25" && (r.params?.des || r.params?.adp) && id == null) return;
  				r.params = { ...r.params, aes: id != null, keyId: id ?? 0 };
 -				if (token === "p25" && id != null) r.params.des = false;
-+				if (token === "p25" && id != null) r.params.des = r.params.adp = false;
++				if (token === "p25" && id != null) { r.params.des = false; delete r.params.adp; }
  			} else if (id != null || r.dmrPrivacy === DMR_PRIV.aes || r.dmrAesKid) {
  				r.dmrPrivacy = id != null ? DMR_PRIV.aes : DMR_PRIV.off;
  				r.dmrPrivacyKey = id ?? 0;

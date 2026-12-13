@@ -95,12 +95,13 @@ diff --git a/static/js/editor/views.js b/static/js/editor/views.js
  const rxOnlyGet = (r) => isLowFm(r) || (r.kind ? !r.tagTx || Boolean(keyedRxOnly(r)) : r.rxOnly);
  const rxOnlySet = (r, v) => {
  	// Column setters return an error string or nothing, never the assigned Boolean: Bulk Edit treats truthy as an error.
-@@ -195,7 +195,7 @@
+@@ -195,7 +195,8 @@
  			set: (r, id) => {
  				if (!dmr) {
++					if (token === "p25" && (r.params?.des || r.params?.adp) && id == null) return;
  					r.params = { ...r.params, aes: id != null, keyId: id ?? 0 };
 -					if (token === "p25") r.params.des = false;
-+					if (token === "p25") r.params.des = r.params.adp = false;
++					if (token === "p25") { r.params.des = false; delete r.params.adp; }
  				} else if (id != null || r.dmrPrivacy === privacy || (!is128 && r.dmrAesKid)) {
  					r.dmrPrivacy = id != null ? privacy : DMR_PRIV.off;
  					r.dmrPrivacyKey = id ?? 0;

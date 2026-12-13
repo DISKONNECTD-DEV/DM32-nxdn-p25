@@ -3,7 +3,7 @@ import { test } from "node:test";
 import assert from "node:assert/strict";
 import { empty, encode, decode, newChannel } from "../static/js/codeplug/model.js";
 import { setKind, validKeyHex, withoutSecrets } from "../static/js/codeplug/channelmodes.js";
-import { channelForm } from "../static/js/editor/views.js";
+import { bulkColumns, channelForm } from "../static/js/editor/views.js";
 
 
 test("P25 ADP uses a dedicated five-byte key and preserves conventional and trunked selections", () => {
@@ -30,4 +30,17 @@ test("P25 ADP uses a dedicated five-byte key and preserves conventional and trun
 	}
 	withoutSecrets(image.bytes);
 	assert.deepEqual(decode(image).keyring, []);
+});
+
+test("Bulk AES clear preserves P25 ADP and an explicit AES choice replaces it", () => {
+	const m = empty();
+	m.keyring = [{ alg: 0x84, id: 7, key: "AA".repeat(32) }];
+	const ch = newChannel({ name: "Test" });
+	setKind(m, ch, 2);
+	ch.params = { aes: false, adp: true, keyId: 5 };
+	const field = bulkColumns("channels", m, (s) => s, { rows: [ch] }).find((c) => c.key === "bulkAes");
+	field.set(ch, null);
+	assert.deepEqual(ch.params, { aes: false, adp: true, keyId: 5 });
+	field.set(ch, 7);
+	assert.deepEqual(ch.params, { aes: true, des: false, keyId: 7 });
 });
