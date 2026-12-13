@@ -450,3 +450,13 @@ The host simulator exercises invalid control CRCs, an unlisted talkgroup, a miss
 ### Entering a missing grant channel
 
 Open **Tools → Frequency Scan** while AUTO is receiving a control channel, then select **Missing channel**. In **Map channel**, press OK, enter the voice frequency in MHz and press OK again. The radio stores up to eight receive mappings per control frequency, keyed by protocol and by the complete grant channel number. Selecting the same control frequency in the VFO or a saved AUTO memory uses the same entries. Existing programmed plans and broadcast identifiers still work. P25 overrides are for Phase 1 FDMA. An advertised TDMA grant remains unsupported.
+
+### Recepción, identificación y avisos
+
+- **DMR**. En **Settings → Talk & listen → DMR alias format** elige ASCII de 7 bits, ISO de 8 bits (predeterminado), UTF-8 o UTF-16BE. Activa el envío de texto en el slot correspondiente del canal. El nombre del radio sigue siendo la fuente del alias.
+- **D-STAR**. El indicativo MY sale del nombre general del codeplug. Si ese campo no contiene un indicativo válido, se consulta el nombre guardado en el radio. Se admiten espacios iniciales, SSID de APRS y sufijos /P o /M. Comprueba el indicativo antes de transmitir.
+- **FM**. Con el tono de permiso activado, Default reproduce el chirrido antes de transmitir. Al soltar PTT durante el aviso se cancela la transmisión. Las preferencias de silencio del canal se respetan.
+- **Barras y LED**. Las barras apagadas usan el fondo del tema. La actividad digital con señal suficiente y poco ruido puede encender el LED verde antes de decodificar voz. Las mediciones de la gráfica RSSI se conservan.
+- **PL y DCS**. El audio se silencia tras cuatro lecturas consecutivas sin el tono configurado. Si el chip mantiene la detección durante un cambio de fase, todavía puede escucharse el cierre.
+- **700–900 MHz**. La ruta experimental puede aplicar la ganancia máxima de recepción también en la revisión A con señal débil. Revierte al perder el enganche del sintetizador. La ganancia adicional puede elevar el ruido. Falta medir la sensibilidad con un generador de RF.
+- **CPS compartido**. En sistemas Tier III del DM36 con el firmware compatible, activa **Marcación ETSI de grupos (DM36)** solo para redes que usen esta numeración, como dmrtc. Los sistemas existentes conservan los identificadores directos.
