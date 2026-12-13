@@ -582,6 +582,9 @@ def main():
 	# A D-STAR caller's position on Home, with its speed, course and altitude, from the D-PRS and NMEA lines in its
 	# slow data; CONFIG_DSTAR_GPS, off by default (docs/spec/position.md 8)
 	run('git', 'apply', '--binary', PATCH_DIR / 'dstar-caller-position.patch', cwd=tree)
+	# A YSF caller's position on Home, with its speed and course, from the station record in its V/D data units;
+	# CONFIG_YSF_GPS, off by default (docs/spec/position.md 9)
+	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-caller-position.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
 	# The version is this repository's commit, the time its commit time: the patched tree is never committed
 	version = out('git', 'rev-parse', '--short=8', 'HEAD', cwd=ROOT)
