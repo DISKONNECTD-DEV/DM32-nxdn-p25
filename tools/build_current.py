@@ -624,6 +624,9 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'capacity-plus.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'air-grid-dtmf.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'easy-controls.patch', cwd=tree)
+	# The board registry step reads each board's make variables without this build's CONFIG_ values, so an extension
+	# whose mode another board lacks (--extension p25-gps) no longer fails a check on that board
+	run('git', 'apply', '--binary', PATCH_DIR / 'registry-make-env.patch', cwd=tree)
 	# Keep all existing styles and use the supported size optimization on full images.
 	for patch in ('factory-centered-scroll.patch', 'factory-centered-scroll-tests.patch'):
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
