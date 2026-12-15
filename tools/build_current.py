@@ -627,6 +627,8 @@ def main():
 	# Keep all existing styles and use the supported size optimization on full images.
 	for patch in ('factory-centered-scroll.patch', 'factory-centered-scroll-tests.patch'):
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
+	# GPS: MGRS beside UTM as a Position format, from the same WGS 84 projection
+	run('git', 'apply', '--binary', PATCH_DIR / 'gps-mgrs.patch', cwd=tree)
 	# Optional overlays are independent of the shipped presets. Keep explicit selections
 	# and fail the build on overflow rather than switching off an existing mode.
 	if 'saver' in extra:
