@@ -36,7 +36,7 @@ jobs:
       - uses: actions/checkout@v4
         with:
           repository: donttellmeimcute/dm32-web-cps-flasher
-          ref: 246459bb6e63a2f0a791f6e5a3867ec8ee254936
+          ref: 647370fd6b90fd5b88326b8fbf0be564c6937b1d
           path: builder
           sparse-checkout: tools/languages
           persist-credentials: false
