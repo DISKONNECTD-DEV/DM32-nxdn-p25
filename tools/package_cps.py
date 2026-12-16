@@ -29,6 +29,11 @@ Open in Chrome or Edge. Use the programming cable with the radio booted normally
 
 def package(out, source=URL, firmware_dir=ROOT / "dist"):
     strings = json.loads((ASSETS / "strings.json").read_text())
+    # Each editor feature's strings (strings-<feature>.json) are read after strings.json and may override its texts
+    for extra in sorted(ASSETS.glob("strings-*.json")):
+        more = json.loads(extra.read_text())
+        for lang in strings:
+            strings[lang].update(more.get(lang, {}))
     editor_source = ROOT / "build/current/site"
     with tempfile.TemporaryDirectory() as tmp:
         tree = Path(tmp)
@@ -69,6 +74,9 @@ def package(out, source=URL, firmware_dir=ROOT / "dist"):
         # Channel networks: the Networks tab, a channel's network and hotspot prefix, the networks file and DMRGateway
         # imports (records the firmware built with --extension networks reads)
         git("apply", str(ASSETS / "networks.patch"))
+        # The Channels tab's mode tabs: All, and a tab per mode with its own fields
+        git("apply", str(ASSETS / "channel-tabs.patch"))
+        subprocess.run(["node", "--test", str(tree / "tests/channel-tabs.test.mjs")], check=True)
         # The matching package uses the same default signal tools as this firmware.
         shutil.copyfile(ASSETS / "signal-tools-custommodes.js", tree / "static/js/flasher/custommodes.js")
         # The pinned editor predates the DM-36. Its offline catalog drives serial identification.
