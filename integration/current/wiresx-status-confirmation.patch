@@ -156,7 +156,6 @@ index 1fd1b42..c717809 100644
  void radio_ysf_wx_snapshot(radio_ysf_wx_view_t *out);	// radio task
  
 diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
-index d1c6b19..7f80636 100644
 --- a/core/ui/lang/es.po
 +++ b/core/ui/lang/es.po
 @@ -1,4 +1,5 @@
@@ -165,7 +164,7 @@ index d1c6b19..7f80636 100644
 +# Copyright (c) 2026 lyra XE1POC (changes)
  #
  # The radio's strings in Español (es; docs/dev/translating.md). Kept in step with the source by
-@@ -13,4 +14,9 @@ msgstr ""
+@@ -13,4 +14,9 @@
  "Content-Transfer-Encoding: 8bit\n"
  
 +#: core/ui/ui_menus.c
@@ -173,10 +172,9 @@ index d1c6b19..7f80636 100644
 +msgid "Unconfirmed"
 +msgstr "Sin confirmar"
 +
- #: core/satellite/ui.c
- msgctxt "SATELLITE_ERR_TLE_SAVE"
+ msgctxt "EASY_MENU_TITLE"
+ msgid "Easy"
 diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
-index fb73aec..a816526 100644
 --- a/core/ui/lang/fr.po
 +++ b/core/ui/lang/fr.po
 @@ -1,4 +1,5 @@
@@ -185,7 +183,7 @@ index fb73aec..a816526 100644
 +# Copyright (c) 2026 lyra XE1POC (changes)
  #
  # The radio's strings in Français (fr; docs/dev/translating.md). Kept in step with the source by
-@@ -13,4 +14,9 @@ msgstr ""
+@@ -13,4 +14,9 @@
  "Content-Transfer-Encoding: 8bit\n"
  
 +#: core/ui/ui_menus.c
@@ -193,10 +191,9 @@ index fb73aec..a816526 100644
 +msgid "Unconfirmed"
 +msgstr "Non confirmé"
 +
- #: core/satellite/ui.c
- msgctxt "SATELLITE_ERR_TLE_SAVE"
+ msgctxt "EASY_MENU_TITLE"
+ msgid "Easy"
 diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
-index a99bc43..1c6eed5 100644
 --- a/core/ui/lang/it.po
 +++ b/core/ui/lang/it.po
 @@ -1,4 +1,5 @@
@@ -205,7 +202,7 @@ index a99bc43..1c6eed5 100644
 +# Copyright (c) 2026 lyra XE1POC (changes)
  #
  # The radio's strings in Italiano (it; docs/dev/translating.md). Kept in step with the source by
-@@ -13,4 +14,9 @@ msgstr ""
+@@ -13,4 +14,9 @@
  "Content-Transfer-Encoding: 8bit\n"
  
 +#: core/ui/ui_menus.c
@@ -213,10 +210,9 @@ index a99bc43..1c6eed5 100644
 +msgid "Unconfirmed"
 +msgstr "Non confermato"
 +
- #: core/satellite/ui.c
- msgctxt "SATELLITE_ERR_TLE_SAVE"
+ msgctxt "EASY_MENU_TITLE"
+ msgid "Easy"
 diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
-index 06f6288..2da06e3 100644
 --- a/core/ui/lang/zh.po
 +++ b/core/ui/lang/zh.po
 @@ -1,4 +1,5 @@
@@ -225,7 +221,7 @@ index 06f6288..2da06e3 100644
 +# Copyright (c) 2026 lyra XE1POC (changes)
  #
  # The radio's strings in 中文 (zh; docs/dev/translating.md). Kept in step with the source by
-@@ -15,4 +16,9 @@ msgstr ""
+@@ -15,4 +16,9 @@
  "X-Glyphs: utf8\n"
  
 +#: core/ui/ui_menus.c
@@ -233,8 +229,8 @@ index 06f6288..2da06e3 100644
 +msgid "Unconfirmed"
 +msgstr "未确认"
 +
- #: core/satellite/ui.c
- msgctxt "SATELLITE_ERR_TLE_SAVE"
+ msgctxt "EASY_MENU_TITLE"
+ msgid "Easy"
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
 index 4184792..dfa36b8 100644
 --- a/core/ui/ui_menus.c
