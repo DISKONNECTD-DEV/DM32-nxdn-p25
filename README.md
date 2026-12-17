@@ -303,6 +303,17 @@ En un canal o VFO YSF, abre **Menú rápido › 9 WX**. **Buscar nodo** consulta
 enlazada. Para cambiarla, selecciona **Conectar por ID**, teclea los cinco dígitos y pulsa **OK**. **Desconectar**
 solicita cerrar el enlace. Espera el estado que confirma el nodo antes de hablar con PTT.
 
+**Guardar una sala por canal.** En una memoria YSF, usa **Conectar por ID** y, cuando responda el nodo,
+vuelve a la pantalla principal y mantén pulsado **OK**. Se guardarán la sala y los demás cambios temporales
+del canal. También puedes escribir los cinco dígitos en **Sala WIRES-X** en el editor del canal o en el CPS,
+sin transmitir. Para quitar la sala, deja ese campo vacío y guarda. En CSV usa la columna `YSF Room ID`
+y conserva los ceros iniciales, por ejemplo `00014`.
+
+**Conectar desde memoria.** Selecciona el canal y mantén pulsado **9** en la pantalla principal. Espera
+la confirmación del nodo. Cambiar de canal o escanear no transmite. **Conectar por ID** también muestra
+la sala guardada y permite escribir otra. **Desconectar** conserva la memoria. Si habías puesto el número
+en **Destino**, pásalo a **Sala WIRES-X**. **Destino** es el indicativo de voz y **DG-ID** controla el grupo de radio.
+
 Si el radio indica **RX** y después aparece **Sin respuesta**, revisa la fila **RX**.
 **Data FR 1/4** indica que llegó en orden el primer fragmento de los cuatro esperados.
 Con **4/4**, aún se exige que la respuesta corresponda a la consulta y pase la suma de verificación.
@@ -433,6 +444,16 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 ---
 
 ## English summary
+
+**YSF room memory.** On a stored YSF channel, use **Quick → 9 WX → Connect by ID**. Enter the five digits,
+press **OK** and wait for the node to reply. Return to Home and **hold OK** to save the room and any other
+temporary channel changes. Next time, select that channel and **hold 9** to link. Wait for **Connected**
+before speaking. Tuning and scanning alone never send a link request.
+
+To program a room without transmitting, edit **WIRES-X room** on the radio or in the codeplug editor and save.
+Use the **YSF Room ID** column in CSV. Keep leading zeros such as `00014`. A blank field clears the preset.
+If you entered the room number in **Destination**, move it to **WIRES-X room** and use your usual voice
+destination (typically **ALL**) and DG-ID.
 
 Open firmware for the Baofeng DM-32UV with DMR (Tier II and Tier III), P25 Phase 1, NXDN48/NXDN96,
 M17, YSF (V/D-1, DN and VW), D-STAR DV simplex, FM and AM receive. D-STAR is available in the VFO and stored
