@@ -532,14 +532,17 @@ def main():
 	                help='enable experimental P25 Phase 2 trunked voice')
 	ap.add_argument('--p25-phase2-calibration', type=Path, metavar='FILE',
 	                help='override the measured Phase 2 TX profiles in targets/dm32-p25-phase2-tx.json')
-	ap.add_argument('--extended-fm', action='store_true',
+	extended = ap.add_mutually_exclusive_group()
+	extended.add_argument('--extended-tx', action='store_true',
+	                      help='experimental multimode RX/TX, 200-350 MHz, in a separate build directory')
+	extended.add_argument('--extended-fm', action='store_true',
 	                help='experimental manual narrow FM, 200-350 MHz, in a separate build directory')
 	ap.add_argument('--bench-tx-1p25m', action='store_true',
 	                help='write the 220–230 MHz bench build with a separate name and output directory')
 	ap.add_argument('--monitor-cw-tests-only', action='store_true',
 	                help='run native Monitor Scan/CW regression tests without fetching or building firmware')
 	args = ap.parse_args()
-	if args.extended_fm and args.bench_tx_1p25m:
+	if (args.extended_fm or args.extended_tx) and args.bench_tx_1p25m:
 		ap.error('select only one experimental TX profile')
 	if args.p25_phase2_calibration and not args.p25_phase2:
 		ap.error('--p25-phase2-calibration requires --p25-phase2')
@@ -677,8 +680,10 @@ def main():
 	run('git', 'apply', '--binary', PATCH_DIR / 'ysf-room-memory.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'p25-trunk-manual-hold.patch', cwd=tree)
 	run('git', 'apply', '--binary', PATCH_DIR / 'wiresx-status-confirmation.patch', cwd=tree)
-	if args.extended_fm:
+	if args.extended_fm or args.extended_tx:
 		run('git', 'apply', '--binary', PATCH_DIR / 'extended-fm.patch', cwd=tree)
+	if args.extended_tx:
+		run('git', 'apply', '--binary', PATCH_DIR / 'extended-tx.patch', cwd=tree)
 	if args.p25_phase2:
 		run('git', 'apply', '--binary', PATCH_DIR / 'data-rx.patch', cwd=tree)
 	run('python3', tree / 'tools/i18n.py', '--sync', cwd=tree)
@@ -704,10 +709,11 @@ def main():
 		bench_options = (f'BUILD=build/dm32{variant_suffix}-bench-1p25m',)
 		version += '-bench-1p25m'
 	extended_options = ()
-	if args.extended_fm:
+	if args.extended_fm or args.extended_tx:
 		variant_suffix = '' if args.variant == 'full' else '-' + args.variant
-		extended_options = (f'BUILD=build/dm32{variant_suffix}-ext-fm',)
-		version = version[:11] + '-xfm'
+		profile = 'tx' if args.extended_tx else 'fm'
+		extended_options = (f'BUILD=build/dm32{variant_suffix}-ext-{profile}',)
+		version = version[:11] + '-x' + profile
 	custom = (args.without or args.with_modules or not args.dstar or args.no_m17 or args.no_mdc1200 or bench_options
 	          or args.p25_phase2 or args.dstar_tx_gmsk or args.lang or args.default_lang or args.lto or extra)
 	preset = 'custom' if custom else args.variant
