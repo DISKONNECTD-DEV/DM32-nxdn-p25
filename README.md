@@ -35,6 +35,17 @@ El editor reutiliza la ficha de **DMR Tier III** para guardar un sistema **Capac
 Se han probado tramas sintéticas, audio simulado, selección del slot y bloqueo de PTT. Quedan fuera de esta versión Linked Capacity Plus, acceso restringido RAS, llamadas privadas, datos, emergencia y entrada por PTT a una llamada en curso. Conserva una copia del codeplug y usa un firmware y un editor compatibles.
 
 
+## Fijar un grupo en P25T
+
+En la pantalla principal, mantén pulsado **9** mientras escuchas una llamada de grupo P25T.
+Verás **HOLD TG** y el número del grupo. El escaneo de zona se pausa y la radio sigue las respuestas
+del grupo aunque el sistema le asigne otra frecuencia de voz. Funciona también sin escaneo de zona.
+
+Mantén pulsado **9** de nuevo, incluso entre llamadas, para soltar el grupo y reanudar el escaneo si
+estaba activo. Cambiar de canal también borra la selección. Es un ajuste temporal de recepción.
+El destino del PTT, la afiliación y el codeplug se mantienen. **Sin TG activo** indica que necesitas
+esperar a una llamada de grupo para fijarla.
+
 ## Recepción P25 en redes simulcast
 
 La compensación experimental de ecos viene activada en el receptor P25 Fase 1, tanto en canales convencionales como en el canal de control y la voz FDMA de sistemas troncales. No requiere editar el codeplug. El módem estima el efecto de los símbolos vecinos durante la sincronización y solo aplica la corrección si reduce el error. Al perder la sincronización o cambiar de frecuencia descarta esos coeficientes.
@@ -444,6 +455,11 @@ El proyecto se distribuye bajo [GPL-3.0-or-later](LICENSE) salvo que un archivo 
 ---
 
 ## English summary
+
+**P25T talkgroup hold.** On Home, hold **9** during a group call. **HOLD TG** and the group ID appear.
+The radio pauses zone scanning and follows replies even when the system assigns another voice frequency.
+Hold **9** again to release the group and resume an active scan. This also works between calls.
+Changing channels clears the hold. It affects reception only and leaves PTT and affiliation unchanged.
 
 **YSF room memory.** On a stored YSF channel, use **Quick → 9 WX → Connect by ID**. Enter the five digits,
 press **OK** and wait for the node to reply. Return to Home and **hold OK** to save the room and any other
