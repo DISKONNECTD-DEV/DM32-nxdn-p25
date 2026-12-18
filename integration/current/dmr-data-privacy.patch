@@ -1114,7 +1114,7 @@ index 3f7851a..4db74b0 100644
  AES-256 was checked against a public recording over 10 superframes. For AES-128, a stock radio report supplied
  ALG 0x24, key ID 98 and the PI and late-entry parameters. The host tests compare the derived keystream with OpenSSL
 diff --git a/docs/spec/dmr-data.md b/docs/spec/dmr-data.md
-index 0fee726..728921e 100644
+index 0fee726..fd8d759 100644
 --- a/docs/spec/dmr-data.md
 +++ b/docs/spec/dmr-data.md
 @@ -24,6 +24,7 @@ already decoded), `docs/spec/gotchas.md` 3.6-3.9, 5, 7, 14.1.
@@ -1125,7 +1125,7 @@ index 0fee726..728921e 100644
  
  All default to on with DMR (`CONFIG_DMR_TMS` follows `CONFIG_DMR_SMS`). A feature switched off is compiled out of the service (`if (!CONFIG_...)` guards,
  the linker drops what is unused); its API calls return false. With all five off nothing of the data path is built,
-@@ -814,7 +815,13 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
+@@ -814,7 +815,16 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
    the mailbox; ETSI IP text (the builder's octets, the decoder with and without a byte order mark, ours by default,
    received, confirmed, group, duplicates, a stored TMS default), the passthrough table above. Built a second time
    with `CONFIG_DMR_TMS=0` (`dmrDataServiceTestNoTms`): a TMS heard is neither kept nor ACKed, confirmed still gets
@@ -1136,11 +1136,14 @@ index 0fee726..728921e 100644
 +  with another key is kept without its text (once a minute a sender), clear ones still read.
 +- `tests/host/dmrDataPrivacyTest.c` (14): a public Hytera ARC4 capture decrypted (and our keystream equal to its
 +  blocks), another key ID not; our packets with AES-256, AES-128 and ARC4 read back, a new MI each packet, the header's
-+  fields; a confirmed retry with the same MI; blocked and refused formats.
++  fields; a confirmed retry with the same MI; blocked and refused formats; a seeded fuzz of the receive side
++  (`fuzz.h`: header fields rewritten with good CRCs, bursts lost, doubled or put in, blocks corrupted, burst types
++  changed): nothing read past its buffers under `make SANITIZE=1`, a packet decrypted only with the keyring's key, and
++  damage to a packet's structure never a "decrypted" text that is wrong.
  - `tests/host/dmrDataChainTest.c`: end to end through the real slot engine (a model of the chip's receive reports
    and its page 2 / 0x40 / 0x50 writes), the real call stack and the service: call alert in and its ack out (CRC
    with CRC_MCU_Control), TMS in at rate 1/2, 3/4 and 1 and its ACK packet out, our radio check out and its answer
-@@ -838,3 +845,48 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
+@@ -838,3 +848,48 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
    (12.8): the largest datagram each way, the receiver's limit and one block more; one octet more to the air and the
    ICMP reply to the host on firmware with a narrower air MTU only. The
    bench board sends UDP with a `bench_tx` `data --udp-port` job.
@@ -2076,7 +2079,7 @@ literal 0
 HcmV?d00001
 
 diff --git a/tests/host/Makefile b/tests/host/Makefile
-index 31ed66d..e1110ef 100644
+index 31ed66d..28eed61 100644
 --- a/tests/host/Makefile
 +++ b/tests/host/Makefile
 @@ -88,6 +88,14 @@ TESTS   += dmrDataServiceTestNoTms
@@ -2113,7 +2116,7 @@ index 31ed66d..e1110ef 100644
 +# DMR data privacy (docs/spec/dmr-data.md 14): the privacy header and the encrypted user data, against a real capture
 +TESTS   += dmrDataPrivacyTest
 +PRIVDATA := $(DATA) $(CORE)/dmr/dmrAes.c $(CORE)/crypto/aes256.c $(CORE)/crypto/air_nonce.c $(CORE)/dmr/ambe/ambeFec.c
-+dmrDataPrivacyTest: dmrDataPrivacyTest.c $(PRIVDATA) $(CORE)/dmr/dmrData.h $(CORE)/dmr/dmrAes.h
++dmrDataPrivacyTest: dmrDataPrivacyTest.c $(PRIVDATA) $(CORE)/dmr/dmrData.h $(CORE)/dmr/dmrAes.h fuzz.h
 +	$(CC) $(CFLAGS) -Wshadow -DCONFIG_P25=1 -DCONFIG_AIR_AES=1 -o $@ dmrDataPrivacyTest.c $(PRIVDATA)
 +
  run: run-call
@@ -2121,14 +2124,15 @@ index 31ed66d..e1110ef 100644
  	./dmrCallTest
 diff --git a/tests/host/dmrDataPrivacyTest.c b/tests/host/dmrDataPrivacyTest.c
 new file mode 100644
-index 0000000..e628723
+index 0000000..203c0ad
 --- /dev/null
 +++ b/tests/host/dmrDataPrivacyTest.c
-@@ -0,0 +1,274 @@
+@@ -0,0 +1,403 @@
 +// SPDX-License-Identifier: GPL-3.0-or-later
 +// Copyright (c) 2026 DISKONNECTD-DEV
 +// DMR data privacy (core/dmr/dmrData.c, docs/spec/dmr-data.md 14): the privacy header and the encrypted user data on
-+// send and receive, with each of the keyring's algorithms, against a real capture, and the blocked case.
++// send and receive, with each of the keyring's algorithms, against a real capture, and the blocked case; and a fuzz of
++// the receive side (RFOUNDRY_FUZZ_ITERS, make SANITIZE=1 for the memory checks).
 +//
 +// The capture is the encrypted text message of a Hytera radio (DMRA ARC4, key 1234567890, key ID 1, MI 0C01A418) that
 +// the dsd-fme author posted on lwvmobile/dsd-fme issue 372, as dmrgo's tests carry it (v2/privacy/testdata/data-rc4.txt,
@@ -2138,6 +2142,7 @@ index 0000000..e628723
 +#include <string.h>
 +#include "dmr/dmrData.h"
 +#include "dmr/dmrAes.h"
++#include "fuzz.h"
 +
 +static void unhex(const char *s, uint8_t *out, unsigned n)
 +{
@@ -2388,6 +2393,132 @@ index 0000000..e628723
 +	printf("blockedTest passed\n");
 +}
 +
++// A data header's CRC-CCITT (TS 102 361-1 B.3.8: inverted, masked 0xCCCC) in octets 10-11, as the receiver checks it
++static void fixHeaderCrc(uint8_t h[12])
++{
++	uint16_t crc = 0;
++
++	for (int i = 0; i < 10; i++) {
++		crc ^= (uint16_t)(h[i] << 8);
++		for (int b = 0; b < 8; b++)
++			crc = (crc & 0x8000) ? (uint16_t)((crc << 1) ^ 0x1021) : (uint16_t)(crc << 1);
++	}
++	crc ^= 0xFFFF ^ 0xCCCC;
++	h[10] = (uint8_t)(crc >> 8);
++	h[11] = (uint8_t)crc;
++}
++
++// What the air or a hostile sender can do to an encrypted packet: privacy header and data header fields rewritten
++// (with a good CRC, so they reach the parser), bursts lost, doubled or put in, blocks corrupted, burst types changed.
++// Nothing reads past its buffers (make SANITIZE=1), a packet is decrypted only with a key the keyring gave, and damage
++// to the packet's structure never yields a "decrypted" packet whose text is wrong. (A changed MI or key ID with a good
++// header CRC does decrypt to noise: DMR data privacy has no integrity check of its own.)
++static void fuzzReceive(void)
++{
++	static const char text[] = "Fuzz me: the privacy header and what follows it.";
++	static const struct { uint8_t alg, kid; const uint8_t *key; unsigned len; } ciphers[] = {
++		{ DMR_AES_ALG, 1, aes256Key, sizeof aes256Key },
++		{ DMR_AES128_ALG, 7, aes128Key, sizeof aes128Key },
++		{ DMR_ARC4_ALG, 200, arc4Key, sizeof arc4Key },
++	};
++	static struct { dmrBurst_t b[DMR_DATA_MAX_BURSTS]; int n; unsigned cipher; } seeds[6];
++	static dmrBurst_t b[DMR_DATA_MAX_BURSTS + 4];
++	int count = 0;
++
++	for (unsigned c = 0; c < 3; c++) {
++		setTxCipher(ciphers[c].alg, ciphers[c].kid, ciphers[c].key, ciphers[c].len);
++		seeds[count].n = dmrDataBuildPacket(DMR_DPF_UNCONFIRMED, DMR_SAP_IP, false, 1234, 5678, (const uint8_t *)text,
++						    (int)sizeof text, DMR_TYPE_RATE_1_2, 0, seeds[count].b, DMR_DATA_MAX_BURSTS);
++		seeds[count++].cipher = c;
++		seeds[count].n = dmrDataBuildConfirmed(DMR_SAP_IP, 1234, 5678, (const uint8_t *)text, (int)sizeof text,
++						       DMR_TYPE_RATE_1_2, 0, true, ~0ULL, 0, seeds[count].b, DMR_DATA_MAX_BURSTS);
++		seeds[count++].cipher = c;
++	}
++	dmrDataSetTxCipher(NULL);
++	for (int k = 0; k < count; k++) {
++		uint8_t h[12];
++
++		assert(seeds[k].n >= 3);
++		for (int j = 0; j < 2; j++) {	// the helper's CRC is the builder's, for both headers
++			memcpy(h, seeds[k].b[j].payload, 12);
++			fixHeaderCrc(h);
++			assert(memcmp(h, seeds[k].b[j].payload, 12) == 0);
++		}
++	}
++
++	dmrDataSetKeyLookup(lookup);
++	fuzz_t f;
++	fuzz_init(&f, 0xD47A5EEDULL);
++	long iters = fuzz_iters(20000), got[3] = { 0 }, wrongKey = 0;
++	for (long i = 0; i < iters; i++) {
++		unsigned k = fuzz_below(&f, (uint32_t)count), c = seeds[k].cipher;
++		int n = seeds[k].n;
++
++		memcpy(b, seeds[k].b, (size_t)n * sizeof b[0]);
++		// The receiver holds this packet's key, another key ID's, or none
++		switch (fuzz_below(&f, 3)) {
++		case 0: setRxKey(ciphers[c].alg, ciphers[c].kid, ciphers[c].key, ciphers[c].len); break;
++		case 1: setRxKey(ciphers[c].alg, (uint8_t)(ciphers[c].kid + 1), ciphers[c].key, ciphers[c].len); break;
++		default: setRxKey(0, 0, NULL, 0); break;
++		}
++		uint32_t op = fuzz_below(&f, 6);
++		int at;
++		switch (op) {
++		case 0:	// the privacy header's fields
++			(void)fuzz_mutate(&f, b[1].payload, 10, 10);
++			fixHeaderCrc(b[1].payload);
++			break;
++		case 1:	// the data header's: SAP, blocks to follow, pad, IDs
++			(void)fuzz_mutate(&f, b[0].payload, 10, 10);
++			fixHeaderCrc(b[0].payload);
++			break;
++		case 2:	// a burst lost or heard twice
++			at = (int)fuzz_below(&f, (uint32_t)n);
++			if (fuzz_below(&f, 2) && n > 1) {
++				memmove(&b[at], &b[at + 1], (size_t)(n - at - 1) * sizeof b[0]);
++				n--;
++			} else {
++				memmove(&b[at + 1], &b[at], (size_t)(n - at) * sizeof b[0]);
++				n++;
++			}
++			break;
++		case 3:	// a block's octets
++			at = 2 + (int)fuzz_below(&f, (uint32_t)(n - 2));
++			(void)fuzz_mutate(&f, b[at].payload, 12, 12);
++			break;
++		case 4:	// a header (the data header or the privacy header) again among the blocks
++			at = 1 + (int)fuzz_below(&f, (uint32_t)(n - 1));
++			memmove(&b[at + 1], &b[at], (size_t)(n - at) * sizeof b[0]);
++			b[at] = seeds[k].b[fuzz_below(&f, 2)];
++			n++;
++			break;
++		default:	// a burst's data type
++			b[fuzz_below(&f, (uint32_t)n)].dataType = (uint8_t)fuzz_below(&f, 16);
++			break;
++		}
++		dmrDataRxReset();
++		for (int j = 0; j < n; j++) {
++			if (dmrDataRxBurst(&b[j]) != DMR_DATA_RX_PACKET)
++				continue;
++			const dmrDataPacket_t *p = &dmrDataRxPacket;
++			assert(p->length <= sizeof p->data);
++			assert(p->privacy <= DMR_DATA_NO_KEY);
++			got[p->privacy]++;
++			if (p->privacy != DMR_DATA_DECRYPTED)
++				continue;
++			assert(rxKey.have);	// only with a key the lookup gave
++			if (op == 2 || op == 4 || op == 5)	// the packet's structure only: right, or not a packet
++				assert(p->length == sizeof text && memcmp(p->data, text, sizeof text) == 0);
++			else if (p->length != sizeof text || memcmp(p->data, text, sizeof text) != 0)
++				wrongKey++;	// a rewritten MI or key ID: noise, as the standard has it
++		}
++	}
++	dmrDataSetKeyLookup(NULL);
++	assert(got[DMR_DATA_DECRYPTED] > 0 && got[DMR_DATA_NO_KEY] > 0);
++	printf("fuzzReceive passed: %ld iterations, %ld clear, %ld decrypted (%ld to noise), %ld without the key\n", iters,
++	       got[DMR_DATA_CLEAR], got[DMR_DATA_DECRYPTED], wrongKey, got[DMR_DATA_NO_KEY]);
++}
++
 +int main(void)
 +{
 +	captureTest();
@@ -2396,6 +2527,7 @@ index 0000000..e628723
 +	roundTrip(DMR_ARC4_ALG, 200, arc4Key, sizeof arc4Key);
 +	confirmedRetry();
 +	blockedTest();
++	fuzzReceive();
 +	printf("dmrDataPrivacyTest: all passed\n");
 +	return 0;
 +}
