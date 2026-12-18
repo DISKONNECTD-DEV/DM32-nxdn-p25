@@ -652,6 +652,8 @@ def main():
 		run('git', 'apply', '--binary', '-C1', PATCH_DIR / patch, cwd=tree)
 	# GPS: MGRS beside UTM as a Position format, from the same WGS 84 projection
 	run('git', 'apply', '--binary', PATCH_DIR / 'gps-mgrs.patch', cwd=tree)
+	# DMR data privacy: on an encrypted channel, texts, positions and ARS go encrypted with the voice's key, or not at all
+	run('git', 'apply', '--binary', PATCH_DIR / 'dmr-data-privacy.patch', cwd=tree)
 	# Optional overlays are independent of the shipped presets. Keep explicit selections
 	# and fail the build on overflow rather than switching off an existing mode.
 	if 'saver' in extra:

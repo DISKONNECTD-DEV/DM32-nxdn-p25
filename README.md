@@ -374,7 +374,9 @@ detección, conexión directa y desconexión. La interoperabilidad por RF queda 
 
 El importador de respaldos de fábrica requiere volver a cargar y asignar las claves manualmente. La ubicación de **Encryption ID** en el archivo `.data` sigue por confirmar. [Reporte de interoperabilidad y formato del respaldo](../../issues/42)
 
-En DMR, AES protege la voz. Los SMS/TMS y los datos LRRP se transmiten en claro. Los identificadores de origen y destino, incluido el grupo de conversación, y la posición enviada como GPS Info siguen visibles en la señalización. [Seguimiento del cifrado de datos](../../issues/70).
+En un canal DMR con AES-256, AES-128 o ARC4, los datos también van cifrados con el algoritmo y la clave de la voz: los mensajes de texto, la posición LRRP y el registro ARS. Las llamadas cifradas ya no envían alias ni GPS Info. Si el cifrado está activo y no hay clave para los datos (Basic Privacy, o un ID sin su clave en el llavero), no se envía nada: el mensaje termina con **Encryption on: no key for messages**. Una radio con la misma clave lo lee; una DM‑32 sin ella muestra **Encrypted message: no key**. Pensado para DM‑32 con este firmware: ARC4 coincide con una captura pública de Hytera; AES no se ha probado contra otras marcas ni en el aire. Los identificadores de origen y destino, incluido el grupo de conversación, siguen visibles en la señalización, como en la voz. Detalle: `docs/spec/dmr-data.md` 14 dentro del árbol `build/current`. [Seguimiento del cifrado de datos](../../issues/70).
+
+![Mensaje cifrado leído con la clave](docs/ui/dmr-encrypted-message.png) ![Mensaje cifrado sin la clave](docs/ui/dmr-encrypted-no-key.png) ![No enviado: falta la clave](docs/ui/dmr-encrypted-not-sent.png)
 
 ## Instalar
 

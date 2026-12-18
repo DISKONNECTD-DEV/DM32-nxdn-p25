@@ -1,0 +1,2758 @@
+diff --git a/config/features.mk b/config/features.mk
+index e4d9019..018f01a 100644
+--- a/config/features.mk
++++ b/config/features.mk
+@@ -426,6 +426,11 @@ FEATURES += SATELLITE_TLE
+ # The MMDVM hotspot as an M17 modem (CONFIG_HOTSPOT_M17, set with the derived switches above)
+ FEATURES += HOTSPOT_M17
+ 
++# DMR data privacy (docs/spec/dmr-data.md 14): on a DMR channel with encryption on, text messages, LRRP and ARS go
++# encrypted with the channel's key or not at all, and calls carry no GPS Info or talker alias. Needs AIR_AES
++CONFIG_DMR_DATA_PRIVACY ?= $(if $(and $(filter y,$(CONFIG_AIR_AES)),$(filter y,$(CONFIG_DMR_PRIVACY))),y,n)
++FEATURES += DMR_DATA_PRIVACY
++
+ # Experimental RX-only frequency sweep using DM32's FD6818.
+ CONFIG_MONITOR_SCAN ?= n
+ # Experimental carrier-envelope Morse reception and local practice.
+@@ -497,6 +502,7 @@ $(if $(and $(call feature_on,HOTSPOT_M17),$(if $(and $(call feature_on,HOTSPOT),
+ $(if $(and $(call feature_on,AIR_RAW),$(if $(call feature_on,AIR),,x)),$(error CONFIG_AIR_RAW=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (an air-framed mode)))
+ $(if $(and $(call feature_on,AIR_AES),$(if $(call feature_on,AIR),,x)),$(error CONFIG_AIR_AES=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (an air-framed mode)))
+ $(if $(and $(call feature_on,P25_ADP),$(if $(and $(call feature_on,P25),$(call feature_on,AIR_AES)),,x)),$(error CONFIG_P25_ADP=y needs CONFIG_P25=y and CONFIG_AIR_AES=y))
++$(if $(and $(call feature_on,DMR_DATA_PRIVACY),$(if $(and $(call feature_on,AIR_AES),$(call feature_on,DMR_PRIVACY)),,x)),$(error CONFIG_DMR_DATA_PRIVACY=y needs CONFIG_AIR_AES=y and CONFIG_DMR_PRIVACY=y))
+ $(if $(and $(call feature_on,P25_DES),$(if $(and $(call feature_on,P25),$(call feature_on,AIR_AES)),,x)),$(error CONFIG_P25_DES=y needs CONFIG_P25=y and CONFIG_AIR_AES=y))
+ $(if $(and $(call feature_on,P25_TRUNK),$(if $(call feature_on,P25),,x)),$(error CONFIG_P25_TRUNK=y needs CONFIG_P25=y))
+ $(if $(and $(call feature_on,P25),$(if $(call feature_on,DMR),,x)),$(error CONFIG_P25=y needs CONFIG_DMR=y (its talk groups are the codeplug's contacts)))
+diff --git a/core/config.h b/core/config.h
+index 877ba23..abd9e31 100644
+--- a/core/config.h
++++ b/core/config.h
+@@ -473,6 +473,14 @@
+ 					 CONFIG_DMR_EMERGENCY || CONFIG_DMR_IP_GATEWAY || CONFIG_ZONE_SHARE || CONFIG_CRASH_REPORT || \
+ 					 CONFIG_APRS_DMR)
+ #endif
++// DMR data privacy (docs/spec/dmr-data.md 14): on a DMR channel with encryption on, data goes encrypted with the
++// channel's key or not at all, and calls carry no GPS Info or talker alias
++#ifndef CONFIG_DMR_DATA_PRIVACY
++#define CONFIG_DMR_DATA_PRIVACY		(CONFIG_AIR_AES && CONFIG_DMR_PRIVACY)
++#endif
++#if CONFIG_DMR_DATA_PRIVACY && !(CONFIG_AIR_AES && CONFIG_DMR_PRIVACY)
++#error "CONFIG_DMR_DATA_PRIVACY needs CONFIG_AIR_AES and CONFIG_DMR_PRIVACY"
++#endif
+ // The position service (core/position): the board GPS, a host's NMEA, the fixed position. Built for the GPS and for
+ // everything that reports our position (DMR GPS Info, LRRP, APRS), so each works without the others
+ #ifndef CONFIG_POSITION
+diff --git a/core/dmr/dmrAes.c b/core/dmr/dmrAes.c
+index 88579af..4af0095 100644
+--- a/core/dmr/dmrAes.c
++++ b/core/dmr/dmrAes.c
+@@ -60,24 +60,32 @@ static void aes_voice_block(const dmr_aes_t *a, uint8_t blk[AES_BLOCK_BYTES])
+ 		aes256_encrypt_block(a->key, blk, blk);
+ }
+ 
+-// The superframe's keystream: IV = the MI, then 96 bits more of its LFSR
+-static void generate(dmr_aes_t *a)
++// IV = the MI, then 96 bits more of its LFSR
++static void aes_iv(uint32_t mi, uint8_t blk[AES_BLOCK_BYTES])
+ {
+-	if (a->alg == DMR_ARC4_ALG) {
+-		arc4_generate(a);
+-		return;
+-	}
+-	uint8_t blk[AES_BLOCK_BYTES] = { 0 };
+-	uint32_t m = a->mi;
++	uint32_t m = mi;
+ 
++	memset(blk, 0, AES_BLOCK_BYTES);
+ 	for (unsigned i = 0; i < 4; i++)
+-		blk[i] = (uint8_t)(a->mi >> (24 - 8 * i));
++		blk[i] = (uint8_t)(mi >> (24 - 8 * i));
+ 	for (unsigned i = 32; i < 128; i++) {
+ 		uint32_t b = lfsr_bit(m);
+ 
+ 		m = (m << 1) | b;
+ 		blk[i / 8] = (uint8_t)((blk[i / 8] << 1) | b);
+ 	}
++}
++
++// The superframe's keystream
++static void generate(dmr_aes_t *a)
++{
++	if (a->alg == DMR_ARC4_ALG) {
++		arc4_generate(a);
++		return;
++	}
++	uint8_t blk[AES_BLOCK_BYTES];
++
++	aes_iv(a->mi, blk);
+ 	aes_voice_block(a, blk);	// the first output block only feeds the next one
+ 	for (unsigned at = 0; at < DMR_AES_SF_BYTES; at += AES_BLOCK_BYTES) {
+ 		aes_voice_block(a, blk);
+@@ -109,6 +117,44 @@ void dmrAesStop(dmr_aes_t *a)
+ 	a->pos = 0xFF;
+ }
+ 
++bool dmrDataCipherXor(uint8_t alg, const uint8_t *key, uint32_t mi, uint8_t *buf, unsigned len)
++{
++	if (key == NULL || mi == 0 || dmrVoiceCipherKeyBytes(alg) == 0)
++		return false;
++	if (alg == DMR_ARC4_ALG) {
++		uint8_t seed[DMR_ARC4_KEY_BYTES + 4], ks[32];
++
++		memcpy(seed, key, DMR_ARC4_KEY_BYTES);
++		for (unsigned i = 0; i < 4; i++)
++			seed[DMR_ARC4_KEY_BYTES + i] = (uint8_t)(mi >> (24 - 8 * i));
++		// A slice at a time keeps the stack small; each slice runs the stream on from the start (a packet is short)
++		for (unsigned at = 0; at < len; at += sizeof ks) {
++			unsigned n = len - at < sizeof ks ? len - at : (unsigned)sizeof ks;
++
++			arc4_drop256(seed, sizeof seed, at, ks, n);
++			for (unsigned i = 0; i < n; i++)
++				buf[at + i] ^= ks[i];
++		}
++		wipe(seed, sizeof seed);
++		wipe(ks, sizeof ks);
++		return true;
++	}
++	dmr_aes_t a = { .key = key, .alg = alg };
++	uint8_t blk[AES_BLOCK_BYTES];
++
++	aes_iv(mi, blk);
++	aes_voice_block(&a, blk);	// the first output block only feeds the next one, as in voice
++	for (unsigned at = 0; at < len; at += AES_BLOCK_BYTES) {
++		unsigned n = len - at < AES_BLOCK_BYTES ? len - at : AES_BLOCK_BYTES;
++
++		aes_voice_block(&a, blk);
++		for (unsigned i = 0; i < n; i++)
++			buf[at + i] ^= blk[i];
++	}
++	wipe(blk, sizeof blk);
++	return true;
++}
++
+ bool dmrAesPiParse(const uint8_t pi[DMR_AES_PI_BYTES], uint8_t *kid, uint32_t *mi)
+ {
+ 	return dmrVoiceCipherPiParse(pi, DMR_AES_ALG, kid, mi);
+diff --git a/core/dmr/dmrAes.h b/core/dmr/dmrAes.h
+index c212c08..2c1e7d4 100644
+--- a/core/dmr/dmrAes.h
++++ b/core/dmr/dmrAes.h
+@@ -51,6 +51,12 @@ uint32_t dmrVoiceCipherNextMi(uint8_t alg, uint32_t mi);
+ bool dmrVoiceCipherPiParse(const uint8_t pi[DMR_AES_PI_BYTES], uint8_t alg, uint8_t *kid, uint32_t *mi);
+ void dmrVoiceCipherPiBuild(uint8_t alg, uint8_t kid, uint32_t mi, uint32_t dst, uint8_t pi[DMR_AES_PI_BYTES]);
+ void dmrAesStop(dmr_aes_t *a);	// wipes the keystream
++// Data privacy (docs/spec/dmr-data.md 14): XOR len octets of a data packet's user data with the keystream of alg, key
++// and mi, in place. ARC4: the five key octets and the big-endian MI, its first 256 octets dropped (the layout of the
++// public DMRA capture, dmrgo privacy/data.go). AES-128 / AES-256: as a voice superframe (the MI and 96 more LFSR bits
++// the IV, OFB, the first block feeding the next) running on for the packet's length. False for another algorithm, no
++// key or a zero MI: buf is left as it is
++bool dmrDataCipherXor(uint8_t alg, const uint8_t *key, uint32_t mi, uint8_t *buf, unsigned len);
+ // The first 10 octets of a PI header: true for AES-256 in the Motorola layout, with a key ID and an MI
+ bool dmrAesPiParse(const uint8_t pi[DMR_AES_PI_BYTES], uint8_t *kid, uint32_t *mi);
+ void dmrAesPiBuild(uint8_t kid, uint32_t mi, uint32_t dst, uint8_t pi[DMR_AES_PI_BYTES]);
+diff --git a/core/dmr/dmrData.c b/core/dmr/dmrData.c
+index 94c3a73..2bf9bdd 100644
+--- a/core/dmr/dmrData.c
++++ b/core/dmr/dmrData.c
+@@ -30,6 +30,20 @@ static bool    rxCollecting = false;
+ static uint8_t rxBlocksReceived;
+ static uint16_t rxBytes;
+ 
++#if CONFIG_DMR_DATA_PRIVACY
++#include "dmr/dmrAes.h"
++#include "crypto/air_nonce.h"
++
++#define PHEAD_ENCRYPTED				0x01		// low nibble of the first manufacturer octet: the user data is encrypted
++
++static dmrDataCipher_t txCipher;				// alg 0 and not blocked: data goes clear
++static uint32_t txConfirmedMi;					// the confirmed packet in hand: its retries resend its first try's blocks
++static dmrDataKeyLookup_t keyLookup;
++// The privacy header of the packet being received (TS 102 361-1 9.2.9 P_HEAD)
++static struct { bool on; uint8_t alg, kid, sap; uint32_t mi; } rxPrivacy;
++#endif
++static void rxDecrypt(dmrDataPacket_t *p);
++
+ static void putId(uint8_t *p, uint32_t id)
+ {
+ 	p[0] = (id >> 16) & 0xFF;
+@@ -136,6 +150,88 @@ static void setBurst(dmrBurst_t *burst, uint8_t dataType, const uint8_t *payload
+ 	memcpy(burst->payload, payload, length);
+ }
+ 
++#if CONFIG_DMR_DATA_PRIVACY
++static void wipe(void *p, size_t n)
++{
++	volatile uint8_t *b = p;
++
++	while (n--)
++	{
++		*b++ = 0;
++	}
++}
++
++void dmrDataSetTxCipher(const dmrDataCipher_t *cipher)
++{
++	wipe(&txCipher, sizeof txCipher);
++	if (cipher != NULL)
++	{
++		txCipher = *cipher;
++	}
++}
++
++bool dmrDataTxPrivate(void)
++{
++	return (txCipher.alg != 0) || txCipher.blocked;
++}
++
++bool dmrDataTxBlocked(void)
++{
++	return txCipher.blocked;
++}
++
++void dmrDataSetKeyLookup(dmrDataKeyLookup_t lookup)
++{
++	keyLookup = lookup;
++}
++
++// A fresh MI: air_nonce never gives a transmission's value twice (the boot epoch and a counter), and running it under
++// the key makes it look random
++static uint32_t newMi(void)
++{
++	uint8_t n[AES_BLOCK_BYTES];
++	uint32_t mi = 0;
++
++	while (mi == 0)
++	{
++		air_nonce(txCipher.key, 0, n);
++		mi = getU32(n);
++	}
++	wipe(n, sizeof n);
++	return mi;
++}
++
++// The privacy header after the first header (P_HEAD, TS 102 361-1 9.2.9): the user data's SAP and DPF 15, MFID 0x10,
++// then the algorithm (bits 6-4) with the encrypted flag, the key ID, two zero octets and the MI, the layout of the
++// public captures (dmrgo privacy/data.go, MIT)
++static void privacyHeader(uint8_t sap, uint32_t mi, dmrBurst_t *out)
++{
++	uint8_t buf[12];
++
++	buf[0] = (uint8_t)(sap << 4) | DMR_DPF_PROPRIETARY;
++	buf[1] = DMR_FID_MOTOROLA;
++	buf[2] = (uint8_t)((txCipher.alg & 0x07) << 4) | PHEAD_ENCRYPTED;
++	buf[3] = txCipher.kid;
++	buf[4] = 0;
++	buf[5] = 0;
++	putU32(&buf[6], mi);
++	addCRC16(buf, 0xCC);
++	setBurst(out, DMR_TYPE_DATA_HEADER, buf, 12);
++}
++
++// The bursts a privacy header adds to a packet of SAP sap: none sent clear, or one that already is proprietary
++static int privacyBursts(uint8_t sap)
++{
++	return ((txCipher.alg != 0) && (sap != DMR_SAP_PROPRIETARY)) ? DMR_DATA_PRIVACY_BURSTS : 0;
++}
++#else
++static int privacyBursts(uint8_t sap)
++{
++	(void)sap;
++	return 0;
++}
++#endif
++
+ int dmrDataBuildCSBK(const uint8_t csbk[10], dmrBurst_t *out)
+ {
+ 	uint8_t buf[12];
+@@ -225,12 +321,13 @@ int dmrDataPacketBursts(int length, uint8_t blockType)
+ 		return 0;
+ 	}
+ 	int blocks = (length + 4 + blockLen - 1) / blockLen;
++	int privacy = privacyBursts(DMR_SAP_IP);
+ 
+-	if ((((blocks * blockLen) - 4 - length) > 31) || (blocks > 127) || ((blocks * blockLen) > DMR_DATA_MAX_PACKET))
++	if ((((blocks * blockLen) - 4 - length) > 31) || ((blocks + privacy) > 127) || ((blocks * blockLen) > DMR_DATA_MAX_PACKET))
+ 	{
+ 		return 0;
+ 	}
+-	return 1 + blocks;
++	return 1 + privacy + blocks;
+ }
+ 
+ // Unconfirmed packet of Rate 1/2, Rate 3/4 or Rate 1 blocks, preceded by preamble CSBKs
+@@ -246,27 +343,44 @@ int dmrDataBuildPacket(uint8_t dpf, uint8_t sap, bool group, uint32_t dst, uint3
+ 
+ 	int blocks = (length + 4 + blockLen - 1) / blockLen;
+ 	int padOctets = (blocks * blockLen) - 4 - length;
+-	int bursts = preambles + 1 + blocks;
++	int privacy = privacyBursts(sap);
++	int bursts = preambles + 1 + privacy + blocks;
+ 	uint8_t buf[12];
+ 
+-	if ((length <= 0) || (padOctets > 31) || (blocks > 127) || (bursts > maxBursts) || ((blocks * blockLen) > DMR_DATA_MAX_PACKET))
++	if ((length <= 0) || (padOctets > 31) || ((blocks + privacy) > 127) || (bursts > maxBursts) ||
++		((blocks * blockLen) > DMR_DATA_MAX_PACKET))
+ 	{
+ 		return 0;
+ 	}
++#if CONFIG_DMR_DATA_PRIVACY
++	if (txCipher.blocked)
++	{
++		return 0;// encryption on and no data cipher: nothing goes clear
++	}
++#endif
+ 
+-	out += dmrDataBuildPreambles(group, dst, src, preambles, 1 + blocks, out);
++	out += dmrDataBuildPreambles(group, dst, src, preambles, 1 + privacy + blocks, out);
+ 
+-	// Figure 8.3, unconfirmed data header
++	// Figure 8.3, unconfirmed data header; with privacy SAP 9, and the privacy header counts as a block to follow
+ 	buf[0] = (group ? 0x80 : 0x00) | ((padOctets & 0x10) ? 0x10 : 0x00) | (dpf & 0x0F);
+-	buf[1] = (sap << 4) | (padOctets & 0x0F);
++	buf[1] = ((privacy ? DMR_SAP_PROPRIETARY : sap) << 4) | (padOctets & 0x0F);
+ 	putId(&buf[2], dst);
+ 	putId(&buf[5], src);
+-	buf[8] = 0x80 | blocks;// Full message
++	buf[8] = 0x80 | (blocks + privacy);// Full message
+ 	buf[9] = 0x00;// FSN: unconfirmed single fragment
+ 	addCRC16(buf, 0xCC);
+ 	setBurst(out++, DMR_TYPE_DATA_HEADER, buf, 12);
+ 
+ 	memcpy(txPacket, data, length);
++#if CONFIG_DMR_DATA_PRIVACY
++	if (privacy)
++	{
++		uint32_t mi = newMi();
++
++		privacyHeader(sap, mi, out++);
++		dmrDataCipherXor(txCipher.alg, txCipher.key, mi, txPacket, (unsigned)length);
++	}
++#endif
+ 	memset(&txPacket[length], 0, padOctets);
+ 	uint32_t crc = dmrDataCRC32(txPacket, length + padOctets);
+ 	uint8_t *crcPos = &txPacket[length + padOctets];
+@@ -302,7 +416,8 @@ int dmrDataBuildUDTLocation(bool group, uint32_t dst, uint32_t src, const dmrDat
+ 	int bursts = preambles + 2;
+ 	uint8_t buf[12];
+ 
+-	if (bursts > maxBursts)
++	// A UDT packet has no privacy header: on an encrypted channel it doesn't go (docs/spec/dmr-data.md 14)
++	if ((bursts > maxBursts) || dmrDataTxPrivate())
+ 	{
+ 		return 0;
+ 	}
+@@ -806,13 +921,20 @@ int dmrDataBuildConfirmed(uint8_t sap, uint32_t dst, uint32_t src, const uint8_t
+ 	}
+ 
+ 	int padOctets = (total * dataLen) - 4 - length;
+-	int bursts = preambles + 1 + count;
++	int privacy = privacyBursts(sap);
++	int bursts = preambles + 1 + privacy + count;
+ 	uint8_t buf[DMR_BURST_PAYLOAD_MAX];
+ 
+ 	if ((count == 0) || (padOctets > 31) || (bursts > maxBursts))
+ 	{
+ 		return 0;
+ 	}
++#if CONFIG_DMR_DATA_PRIVACY
++	if (txCipher.blocked)
++	{
++		return 0;// encryption on and no data cipher: nothing goes clear
++	}
++#endif
+ 
+ 	for (int i = 0; i < preambles; i++)
+ 	{
+@@ -826,17 +948,30 @@ int dmrDataBuildConfirmed(uint8_t sap, uint32_t dst, uint32_t src, const uint8_t
+ 	}
+ 
+ 	// C_HEAD (Table 9.10): individual, response requested, POC, DPF 3; SAP; addresses; F and the blocks in this
+-	// transmission (the POC stays the first try's, 9.3.22); S clear, N(S), FSN 1000 (a single fragment)
++	// transmission (the POC stays the first try's, 9.3.22); S clear, N(S), FSN 1000 (a single fragment). With privacy
++	// SAP 9, and every try carries the privacy header as one of its blocks, with the first try's MI: a selective retry
++	// resends blocks encrypted with it
+ 	buf[0] = 0x40 | ((padOctets & 0x10) ? 0x10 : 0x00) | DMR_DPF_CONFIRMED;
+-	buf[1] = (sap << 4) | (padOctets & 0x0F);
++	buf[1] = ((privacy ? DMR_SAP_PROPRIETARY : sap) << 4) | (padOctets & 0x0F);
+ 	putId(&buf[2], dst);
+ 	putId(&buf[5], src);
+-	buf[8] = (firstTry ? 0x80 : 0x00) | count;
++	buf[8] = (firstTry ? 0x80 : 0x00) | (count + privacy);
+ 	buf[9] = ((ns & 0x07) << 4) | 0x08;
+ 	addCRC16(buf, 0xCC);
+ 	setBurst(out++, DMR_TYPE_DATA_HEADER, buf, 12);
+ 
+ 	memmove(txPacket, pdu, length);
++#if CONFIG_DMR_DATA_PRIVACY
++	if (privacy)
++	{
++		if (firstTry || (txConfirmedMi == 0))
++		{
++			txConfirmedMi = newMi();
++		}
++		privacyHeader(sap, txConfirmedMi, out++);
++		dmrDataCipherXor(txCipher.alg, txCipher.key, txConfirmedMi, txPacket, (unsigned)length);
++	}
++#endif
+ 	memset(&txPacket[length], 0, padOctets);
+ 	uint32_t crc = dmrDataCRC32(txPacket, length + padOctets);
+ 	uint8_t *crcPos = &txPacket[length + padOctets];
+@@ -911,6 +1046,11 @@ int dmrDataBuildEtsiText(bool group, uint32_t dst, uint32_t src, const char *tex
+ 	const int blockLen = 12;
+ 	int length = (int)strlen(text);
+ 
++	// Defined short data has no privacy header: on an encrypted channel the service sends the text as ETSI IP text
++	if (dmrDataTxPrivate())
++	{
++		return 0;
++	}
+ 	if (length > DMR_ETSI_TEXT_MAX)
+ 	{
+ 		length = DMR_ETSI_TEXT_MAX;
+@@ -1305,6 +1445,7 @@ static dmrDataRxResult_t confirmedFinish(dmrDataPacket_t *p)
+ 			p->padOctets = cnf.padOctets;
+ 			p->blocksToFollow = cnf.total;
+ 			p->dataType = cnf.dataType;
++			rxDecrypt(p);
+ 			return DMR_DATA_RX_PACKET;
+ 		}
+ 		if (cnf.good == cnfAll())
+@@ -1444,6 +1585,54 @@ static bool parseHeader(const uint8_t *h, dmrDataPacket_t *p)
+ 	return true;
+ }
+ 
++#if CONFIG_DMR_DATA_PRIVACY
++// The privacy header of the packet in hand: a P_HEAD with MFID 0x10 and the encrypted flag. Another P_HEAD (another
++// maker's) leaves the packet as it came, SAP 9
++static void rxPrivacyHeader(const uint8_t *h)
++{
++	if (!checkCRC16(h, 0xCC) || ((h[0] & 0x0F) != DMR_DPF_PROPRIETARY) || (h[1] != DMR_FID_MOTOROLA) ||
++		((h[2] & 0x0F) != PHEAD_ENCRYPTED))
++	{
++		return;
++	}
++	uint8_t alg = (h[2] >> 4) & 0x07;
++
++	rxPrivacy.on = true;
++	rxPrivacy.alg = alg ? (0x20 | alg) : 0;// the PI header's IDs; 0 is Basic Privacy, which no data key opens
++	rxPrivacy.kid = h[3];
++	rxPrivacy.mi = getU32(&h[6]);
++	rxPrivacy.sap = h[0] >> 4;
++}
++
++// A complete packet that came with a privacy header: decrypted with our key for its algorithm and key ID, its SAP then
++// the user data's. Without the key its user data stays encrypted and it says so
++static void rxDecrypt(dmrDataPacket_t *p)
++{
++	uint8_t key[DMR_DATA_CIPHER_KEY_MAX];
++
++	if (!rxPrivacy.on)
++	{
++		return;
++	}
++	rxPrivacy.on = false;
++	p->sap = rxPrivacy.sap;
++	p->privacy = DMR_DATA_NO_KEY;
++	if ((keyLookup != NULL) && keyLookup(rxPrivacy.alg, rxPrivacy.kid, key))
++	{
++		if (dmrDataCipherXor(rxPrivacy.alg, key, rxPrivacy.mi, p->data, p->length))
++		{
++			p->privacy = DMR_DATA_DECRYPTED;
++		}
++		wipe(key, sizeof key);
++	}
++}
++#else
++static void rxDecrypt(dmrDataPacket_t *p)
++{
++	(void)p;
++}
++#endif
++
+ dmrDataRxResult_t dmrDataRxBurst(const dmrBurst_t *burst)
+ {
+ 	dmrDataPacket_t *p = &dmrDataRxPacket;
+@@ -1465,6 +1654,9 @@ dmrDataRxResult_t dmrDataRxBurst(const dmrBurst_t *burst)
+ 				{
+ 					cnf.total--;// the second header is one of the blocks to follow
+ 				}
++#if CONFIG_DMR_DATA_PRIVACY
++				rxPrivacyHeader(burst->payload);
++#endif
+ 				if (++rxBlocksReceived >= p->blocksToFollow)
+ 				{
+ 					rxCollecting = false;
+@@ -1473,10 +1665,14 @@ dmrDataRxResult_t dmrDataRxBurst(const dmrBurst_t *burst)
+ 			}
+ 
+ 			rxCollecting = false;
++#if CONFIG_DMR_DATA_PRIVACY
++			rxPrivacy.on = false;// each try of a packet sends its privacy header again
++#endif
+ 			if (!checkCRC16(burst->payload, 0xCC) || !parseHeader(burst->payload, p))
+ 			{
+ 				return DMR_DATA_RX_ERROR;
+ 			}
++			p->privacy = DMR_DATA_CLEAR;
+ 
+ 			if (p->blocksToFollow == 0)
+ 			{
+@@ -1551,6 +1747,7 @@ dmrDataRxResult_t dmrDataRxBurst(const dmrBurst_t *burst)
+ 				}
+ 
+ 				p->length = rxBytes - 4 - p->padOctets;
++				rxDecrypt(p);// the CRC-32 is that of the encrypted octets
+ 				return DMR_DATA_RX_PACKET;
+ 			}
+ 
+diff --git a/core/dmr/dmrData.h b/core/dmr/dmrData.h
+index 5040440..aee650e 100644
+--- a/core/dmr/dmrData.h
++++ b/core/dmr/dmrData.h
+@@ -109,10 +109,47 @@ typedef struct
+ 	uint8_t  response;						// response packets: class (7-6), type (5-3), status (2-0)
+ 	uint8_t  dataType;						// DT of the blocks
+ 	bool     firstTry;						// confirmed: the header's F (full message) flag
++	uint8_t  privacy;						// dmrDataPrivacy_t: how its user data came
+ 	uint16_t length;						// user data length
+ 	uint8_t  data[DMR_DATA_MAX_PACKET];
+ } dmrDataPacket_t;
+ 
++// Data privacy (docs/spec/dmr-data.md 14). A packet sent with a cipher set carries the privacy header (a P_HEAD with
++// FID 0x10: algorithm, key ID, 32-bit MI) after its first header, whose SAP becomes 9, and its user data encrypted (the
++// pad octets and the CRC-32 are clear, the CRC is that of the encrypted octets). A packet received that way is
++// decrypted with the key the receive lookup gives for its algorithm and key ID, and its SAP is the P_HEAD's
++typedef enum {
++	DMR_DATA_CLEAR = 0,						// no privacy header
++	DMR_DATA_DECRYPTED,						// encrypted, decrypted with our key
++	DMR_DATA_NO_KEY,						// encrypted, no key of ours for it: the user data is the encrypted octets
++} dmrDataPrivacy_t;
++#define DMR_DATA_CIPHER_KEY_MAX		32
++
++#if CONFIG_DMR_DATA_PRIVACY
++typedef struct
++{
++	uint8_t alg;							// DMR_AES_ALG, DMR_AES128_ALG or DMR_ARC4_ALG (dmrAes.h); 0: data goes clear
++	uint8_t kid;							// the key ID sent in the privacy header
++	bool    blocked;						// encryption on without a data cipher (Basic Privacy, no key): nothing goes
++	uint8_t key[DMR_DATA_CIPHER_KEY_MAX];
++} dmrDataCipher_t;
++// What our packets go with from now on; NULL: clear. The key is copied
++void dmrDataSetTxCipher(const dmrDataCipher_t *cipher);
++// True while our data must not go clear (a cipher or blocked): the formats without a privacy header (defined short
++// data, UDT) are refused then, and nothing at all goes while blocked
++bool dmrDataTxPrivate(void);
++// True while encryption is on without a data cipher: nothing at all goes
++bool dmrDataTxBlocked(void);
++// The receive lookup: the key of alg and kid into key, false when we have none
++typedef bool (*dmrDataKeyLookup_t)(uint8_t alg, uint8_t kid, uint8_t key[DMR_DATA_CIPHER_KEY_MAX]);
++void dmrDataSetKeyLookup(dmrDataKeyLookup_t lookup);
++// The bursts a privacy header adds to a packet: one header burst
++#define DMR_DATA_PRIVACY_BURSTS		1
++#else
++static inline bool dmrDataTxPrivate(void) { return false; }
++static inline bool dmrDataTxBlocked(void) { return false; }
++#endif
++
+ typedef enum
+ {
+ 	DMR_DATA_RX_NONE,							// burst consumed, nothing complete yet
+diff --git a/core/dmr/dmrDataService.c b/core/dmr/dmrDataService.c
+index 6e906c0..0326787 100644
+--- a/core/dmr/dmrDataService.c
++++ b/core/dmr/dmrDataService.c
+@@ -639,7 +639,7 @@ static void ipTransmit(void)
+ 		// One burst kept for the terminator
+ 		count = dmrDataBuildConfirmed(ipx.sap, ipx.dst, channel.ownId, pdu, n, ipConfirmedRate, ipx.ns, ipx.firstTry,
+ 										(ipx.blocks != 0) ? ipx.blocks : ~0ULL, IP_PREAMBLES, txBursts, DMR_DATA_MAX_BURSTS - 1);
+-		if ((count == 0) && (ipx.tries == 0))
++		if ((count == 0) && (ipx.tries == 0) && !dmrDataTxBlocked())
+ 		{
+ 			stats.ipCnfTooLong++;// longer than one confirmed packet can carry: as it would go without the setting
+ 			ipx.confirmed = false;
+@@ -1076,6 +1076,21 @@ static bool smsTransmit(void)
+ 	{
+ 		return false;
+ 	}
++	// On an encrypted channel (docs/spec/dmr-data.md 14): no key for its data, the message doesn't go at all; defined
++	// short data has no privacy header, so the text goes as ETSI IP text, encrypted
++	if (dmrDataTxBlocked())
++	{
++		sms.state = DMR_REQ_FAILED;
++		sms.waiting = false;
++		stats.smsFailed++;
++		post(DMR_DATA_EV_SMS_NO_KEY, sms.dst);
++		return false;
++	}
++	if (dmrDataTxPrivate() && (sms.format == DMR_SMS_FORMAT_ETSI))
++	{
++		sms.format = DMR_SMS_FORMAT_ETSI_IP;
++		sms.ack = sms.ack && (settings.ipConfirmed != DMR_IPC_OFF);// as ETSI IP text has it (dmrDataServiceSendSMSFormat)
++	}
+ 
+ 	if (sms.tries == 0)
+ 	{
+@@ -2411,6 +2426,8 @@ static void rxResult(dmrDataRxResult_t result, bool block)
+ }
+ 
+ // A received message into the inbox (replacing the oldest when full), announced
++static uint8_t rxPrivacyNow;	// dmrDataPrivacy_t of the packet in hand, for the message it holds
++
+ static void inboxStore(uint32_t src, uint32_t dst, bool group, uint8_t seq, uint8_t format, const char *text)
+ {
+ 	lock();
+@@ -2423,6 +2440,7 @@ static void inboxStore(uint32_t src, uint32_t dst, bool group, uint8_t seq, uint
+ 	message->receivedAt = now;
+ 	message->unread = true;
+ 	message->format = format;
++	message->privacy = rxPrivacyNow;
+ 	strncpy(message->text, text, sizeof(message->text) - 1);
+ 	message->text[sizeof(message->text) - 1] = '\0';
+ 	inboxNewest = next;
+@@ -2458,6 +2476,30 @@ static void handlePacket(const dmrDataPacket_t *packet)
+ 		queueReplyEntry(&reply);
+ 		return;
+ 	}
++	rxPrivacyNow = packet->privacy;
++#if CONFIG_DMR_DATA_PRIVACY
++	// Encrypted with a key we don't have (docs/spec/dmr-data.md 14): its link layer ACK goes as for any packet, nothing
++	// in it is read or passed on, and one to us shows as a message without text, so the user knows something came. One
++	// a minute from a sender, so its position reports don't fill the inbox
++	if (packet->privacy == DMR_DATA_NO_KEY)
++	{
++		if (forUs)
++		{
++			stats.rxForUs++;
++			if (reply.response != 0)
++			{
++				queueReplyEntry(&reply);
++			}
++			const dmrDataMessage_t *last = (inboxUsed > 0) ? &inbox[inboxNewest] : NULL;
++			if ((last == NULL) || (last->privacy != DMR_DATA_NO_KEY) || (last->src != packet->src) ||
++				((uint32_t)(now - last->receivedAt) >= 60000u))
++			{
++				inboxStore(packet->src, packet->dst, packet->group, 0, DMR_SMS_FORMAT_ETSI_IP, "");
++			}
++		}
++		return;
++	}
++#endif
+ 	if (env.packet)
+ 	{
+ 		env.packet(packet, env.ctx);
+diff --git a/core/dmr/dmrDataService.h b/core/dmr/dmrDataService.h
+index c08d792..ba8ad21 100644
+--- a/core/dmr/dmrDataService.h
++++ b/core/dmr/dmrDataService.h
+@@ -33,6 +33,8 @@ typedef struct
+ 	uint8_t  seq;							// TMS sequence number, to spot a sender's retries
+ 	bool     unread;						// not shown on the radio yet
+ 	uint8_t  format;						// dmr_sms_format_t it came in (a reply goes the same way)
++	uint8_t  privacy;						// dmrDataPrivacy_t: came clear, encrypted and decrypted, or encrypted
++											// with a key we don't have (no text then)
+ 	char     text[sizeof(((dmrDataTMS_t *)0)->text)];
+ } dmrDataMessage_t;
+ 
+@@ -101,6 +103,8 @@ typedef enum
+ 	DMR_DATA_EV_POSITION,					// id: peer, lat_e7 / lon_e7: reported coordinates
+ 	DMR_DATA_EV_POSITION_NO_FIX,			// id: peer responded without a usable fix
+ 	DMR_DATA_EV_POSITION_FAILED,			// id: no report, or request could not be sent
++	DMR_DATA_EV_SMS_NO_KEY,					// id: the destination; not sent: encryption is on and there is no key for
++											// the channel's data (docs/spec/dmr-data.md 14)
+ } dmrDataEventKind_t;
+ 
+ typedef struct
+diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
+index 2526bc2..8054e5c 100644
+--- a/core/radio/radio_sm.c
++++ b/core/radio/radio_sm.c
+@@ -2395,6 +2395,15 @@ static void dmr_configure(radio_sm_t *sm)
+ 	}
+ #endif
+ #endif
++#if CONFIG_DMR_DATA_PRIVACY
++	// An encrypted channel's calls carry no talker alias: it rides in the clear embedded LC (docs/spec/dmr-data.md 14)
++	if (privacy) {
++		alias = false;
++#if CONFIG_DMR_TALKER_ALIAS
++		cfg.tx_alias[0] = '\0';
++#endif
++	}
++#endif
+ #if CONFIG_DMR_EMERGENCY
+ 	// In emergency: every call carries the emergency service option, goes to the emergency target, and doesn't wait
+ 	// for a busy channel (docs/spec/dmr-emergency.md 3)
+@@ -2808,6 +2817,13 @@ static void dmr_gps_tx(const radio_sm_t *sm, uint32_t now_ms)
+ 	int32_t lat, lon;
+ 	uint32_t err_m;
+ 	bool send;
++#if CONFIG_DMR_DATA_PRIVACY
++	// No position beside encrypted voice: GPS Info rides in the clear embedded LC (docs/spec/dmr-data.md 14)
++	if (dmr_privacy_pick(sm).type != DMR_PRIVACY_OFF) {
++		dmr_call_set_tx_gps(NULL);
++		return;
++	}
++#endif
+ 	if (own_position(&lat, &lon, &err_m, &send, now_ms) && (send || sm->view.dmr.gps_tx_channel)) {
+ 		dmr_gps_t g = { .err = dmr_gps_err_code(err_m), .lat = lat, .lon = lon };
+ 		dmr_call_set_tx_gps(&g);
+@@ -3754,6 +3770,46 @@ static bool data_own_position(lrrpPosition_t *position, uint32_t now_ms, void *c
+ }
+ #endif
+ 
++#if CONFIG_DMR_DATA_PRIVACY
++// Data privacy (docs/spec/dmr-data.md 14): the key of an encrypted data packet, from the keyring as for voice
++static bool data_key_lookup(uint8_t alg, uint8_t kid, uint8_t key[DMR_DATA_CIPHER_KEY_MAX])
++{
++	unsigned n = dmrVoiceCipherKeyBytes(alg);
++	return n != 0 && kid != 0 && codeplug_traffic_key(CODEPLUG_SYSTEM_NONE, alg, kid, key, n) == (int)n;
++}
++
++// Our data goes with the channel's encryption, the algorithm and key its voice uses. Encryption on without a key for it,
++// or Basic Privacy (no data form), and nothing goes. Looked up again when the channel or its privacy changes
++static void data_cipher(const radio_sm_t *sm, uint32_t channel_key)
++{
++	static uint32_t last_channel, last_privacy = 0xFFFFFFFFu;
++	static const uint8_t algs[DMR_PRIVACY_NUM_TYPES] = {
++		[DMR_PRIVACY_AES256] = DMR_AES_ALG,
++		[DMR_PRIVACY_AES128] = DMR_AES128_ALG,
++		[DMR_PRIVACY_MOTOROLA_EP] = DMR_ARC4_ALG,
++	};
++	dmrPrivacyKey_t k = dmr_privacy_pick(sm);
++	uint32_t privacy = (uint32_t)k.type << 16 | k.key;
++
++	if (channel_key == last_channel && privacy == last_privacy)
++		return;
++	last_channel = channel_key;
++	last_privacy = privacy;
++	dmrDataCipher_t c;
++	memset(&c, 0, sizeof c);
++	if (k.type != DMR_PRIVACY_OFF) {
++		c.alg = algs[k.type];
++		c.kid = (uint8_t)k.key;
++		if (c.alg == 0 || !data_key_lookup(c.alg, c.kid, c.key)) {
++			c.alg = 0;
++			c.blocked = true;
++		}
++	}
++	dmrDataSetTxCipher((c.alg != 0 || c.blocked) ? &c : NULL);
++	memset(&c, 0, sizeof c);
++}
++#endif
++
+ static void data_init(radio_sm_t *sm)
+ {
+ 	dmrDataEnv_t env = { .txStart = data_tx_start, .channelClear = data_channel_clear,
+@@ -3762,6 +3818,9 @@ static void data_init(radio_sm_t *sm)
+ #if CONFIG_DMR_AIR_QUEUE
+ 	airqInit();
+ #endif
++#if CONFIG_DMR_DATA_PRIVACY
++	dmrDataSetKeyLookup(data_key_lookup);
++#endif
+ #if CONFIG_APRS_RX
+ 	env.position = data_position;
+ #endif
+@@ -3849,6 +3908,9 @@ static void data_tick(radio_sm_t *sm, uint32_t now_ms)
+ 		h = (h ^ vals[i]) * 16777619u;
+ 	}
+ 	c.channelKey = h;
++#if CONFIG_DMR_DATA_PRIVACY
++	data_cipher(sm, h);
++#endif
+ #if CONFIG_DMR_IP_GATEWAY
+ 	// Control station passthrough while the PC can take the packets (docs/spec/usb-network.md 5.2)
+ 	dmrDataServiceSetPassthrough(hostlink_net_passthrough_active());
+diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
+index 449cf3f..8e63cf6 100644
+--- a/core/ui/lang/es.po
++++ b/core/ui/lang/es.po
+@@ -87,6 +87,11 @@ msgctxt "MSG_BANNER_FROM"
+ msgid "Message from "
+ msgstr "Mensaje de "
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED_NO_KEY"
++msgid "Encrypted message: no key"
++msgstr "Mensaje cifrado: sin clave"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_SENT_TO"
+ msgid "Sent to "
+@@ -97,6 +102,16 @@ msgctxt "MSG_BANNER_DELIVERED_TO"
+ msgid "Delivered to "
+ msgstr "Entregado a "
+ 
++#: core/ui/ui_app.c
++msgctxt "SHARE_BANNER_NOT_SENT_TO"
++msgid "Not sent to "
++msgstr "No enviado a "
++
++#: core/ui/ui_app.c
++msgctxt "MSG_BANNER_NO_KEY"
++msgid "Encryption on: no key for messages"
++msgstr "Cifrado activo: sin clave para mensajes"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_NO_ANSWER_FROM"
+ msgid "No answer from "
+@@ -172,11 +187,6 @@ msgctxt "SHARE_BANNER_ZONE_FROM"
+ msgid "⤓ Zone from "
+ msgstr "⤓ Zona de "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "SHARE_BANNER_NOT_SENT_TO"
+-msgid "Not sent to "
+-msgstr "No enviado a "
+-
+ #: core/ui/ui_app.c
+ msgctxt "SHARE_BANNER_TRY_ON_DMR"
+ msgid "Try again on a DMR channel"
+@@ -2242,6 +2252,11 @@ msgctxt "MSG_BODY_TO"
+ msgid "To "
+ msgstr "A "
+ 
++#: core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED"
++msgid "encrypted"
++msgstr "cifrado"
++
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHOOSE_MORE_BACK"
+ msgid "OK choose  # more  Back"
+diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
+index f2fdc30..0c59bfc 100644
+--- a/core/ui/lang/fr.po
++++ b/core/ui/lang/fr.po
+@@ -87,6 +87,11 @@ msgctxt "MSG_BANNER_FROM"
+ msgid "Message from "
+ msgstr "Message de "
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED_NO_KEY"
++msgid "Encrypted message: no key"
++msgstr "Message chiffré: sans clé"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_SENT_TO"
+ msgid "Sent to "
+@@ -97,6 +102,16 @@ msgctxt "MSG_BANNER_DELIVERED_TO"
+ msgid "Delivered to "
+ msgstr "Délivré à "
+ 
++#: core/ui/ui_app.c
++msgctxt "SHARE_BANNER_NOT_SENT_TO"
++msgid "Not sent to "
++msgstr "Non envoyé à "
++
++#: core/ui/ui_app.c
++msgctxt "MSG_BANNER_NO_KEY"
++msgid "Encryption on: no key for messages"
++msgstr "Chiffrement actif: pas de clé"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_NO_ANSWER_FROM"
+ msgid "No answer from "
+@@ -172,11 +187,6 @@ msgctxt "SHARE_BANNER_ZONE_FROM"
+ msgid "⤓ Zone from "
+ msgstr "⤓ Zone de "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "SHARE_BANNER_NOT_SENT_TO"
+-msgid "Not sent to "
+-msgstr "Non envoyé à "
+-
+ #: core/ui/ui_app.c
+ msgctxt "SHARE_BANNER_TRY_ON_DMR"
+ msgid "Try again on a DMR channel"
+@@ -2242,6 +2252,11 @@ msgctxt "MSG_BODY_TO"
+ msgid "To "
+ msgstr "À "
+ 
++#: core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED"
++msgid "encrypted"
++msgstr "chiffré"
++
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHOOSE_MORE_BACK"
+ msgid "OK choose  # more  Back"
+diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
+index 2d52f03..687a75b 100644
+--- a/core/ui/lang/it.po
++++ b/core/ui/lang/it.po
+@@ -87,6 +87,11 @@ msgctxt "MSG_BANNER_FROM"
+ msgid "Message from "
+ msgstr "Messaggio da "
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED_NO_KEY"
++msgid "Encrypted message: no key"
++msgstr "Messaggio cifrato: senza chiave"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_SENT_TO"
+ msgid "Sent to "
+@@ -97,6 +102,16 @@ msgctxt "MSG_BANNER_DELIVERED_TO"
+ msgid "Delivered to "
+ msgstr "Consegnato a "
+ 
++#: core/ui/ui_app.c
++msgctxt "SHARE_BANNER_NOT_SENT_TO"
++msgid "Not sent to "
++msgstr "Non inviato a "
++
++#: core/ui/ui_app.c
++msgctxt "MSG_BANNER_NO_KEY"
++msgid "Encryption on: no key for messages"
++msgstr "Cifratura attiva: manca la chiave"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_NO_ANSWER_FROM"
+ msgid "No answer from "
+@@ -172,11 +187,6 @@ msgctxt "SHARE_BANNER_ZONE_FROM"
+ msgid "⤓ Zone from "
+ msgstr "⤓ Zona da "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "SHARE_BANNER_NOT_SENT_TO"
+-msgid "Not sent to "
+-msgstr "Non inviato a "
+-
+ #: core/ui/ui_app.c
+ msgctxt "SHARE_BANNER_TRY_ON_DMR"
+ msgid "Try again on a DMR channel"
+@@ -2242,6 +2252,11 @@ msgctxt "MSG_BODY_TO"
+ msgid "To "
+ msgstr "A "
+ 
++#: core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED"
++msgid "encrypted"
++msgstr "cifrato"
++
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHOOSE_MORE_BACK"
+ msgid "OK choose  # more  Back"
+diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
+index c0676ad..48b6036 100644
+--- a/core/ui/lang/zh.po
++++ b/core/ui/lang/zh.po
+@@ -89,6 +89,11 @@ msgctxt "MSG_BANNER_FROM"
+ msgid "Message from "
+ msgstr "消息来自 "
+ 
++#: core/ui/ui_app.c core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED_NO_KEY"
++msgid "Encrypted message: no key"
++msgstr "加密消息：无密钥"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_SENT_TO"
+ msgid "Sent to "
+@@ -99,6 +104,16 @@ msgctxt "MSG_BANNER_DELIVERED_TO"
+ msgid "Delivered to "
+ msgstr "已送达 "
+ 
++#: core/ui/ui_app.c
++msgctxt "SHARE_BANNER_NOT_SENT_TO"
++msgid "Not sent to "
++msgstr "未发送至 "
++
++#: core/ui/ui_app.c
++msgctxt "MSG_BANNER_NO_KEY"
++msgid "Encryption on: no key for messages"
++msgstr "已启用加密：无消息密钥"
++
+ #: core/ui/ui_app.c
+ msgctxt "BANNER_NO_ANSWER_FROM"
+ msgid "No answer from "
+@@ -174,11 +189,6 @@ msgctxt "SHARE_BANNER_ZONE_FROM"
+ msgid "⤓ Zone from "
+ msgstr "⤓ 区域来自 "
+ 
+-#: core/ui/ui_app.c
+-msgctxt "SHARE_BANNER_NOT_SENT_TO"
+-msgid "Not sent to "
+-msgstr "未发送至 "
+-
+ #: core/ui/ui_app.c
+ msgctxt "SHARE_BANNER_TRY_ON_DMR"
+ msgid "Try again on a DMR channel"
+@@ -2244,6 +2254,11 @@ msgctxt "MSG_BODY_TO"
+ msgid "To "
+ msgstr "至 "
+ 
++#: core/ui/ui_menus.c
++msgctxt "MSG_BODY_ENCRYPTED"
++msgid "encrypted"
++msgstr "已加密"
++
+ #: core/ui/ui_menus.c
+ msgctxt "HINT_OK_CHOOSE_MORE_BACK"
+ msgid "OK choose  # more  Back"
+diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
+index da7f0f2..ce1a667 100644
+--- a/core/ui/ui_app.c
++++ b/core/ui/ui_app.c
+@@ -709,7 +709,8 @@ static void handle_event(const ui_event_t *ev)
+ 			// The banner shows two lines of the message: more than the event carries, from the inbox
+ 			ui_msg_t m;
+ 			bool got = ui_svc_msg_get(ev->index, &m);
+-			banner(UI_BANNER_MESSAGE, false, ev->id, title, got ? m.text : ev->text);
++			banner(UI_BANNER_MESSAGE, false, ev->id, title, !got ? ev->text :
++				m.no_key ? TR(MSG_BODY_ENCRYPTED_NO_KEY, "Encrypted message: no key") : m.text);
+ 		}
+ 		ui_st.banner.msg = ev->index;
+ 		if (ui_st.message_tone)
+@@ -722,6 +723,12 @@ static void handle_event(const ui_event_t *ev)
+ 				TR(MSG_BANNER_DELIVERED_TO, "Delivered to "));
+ 			station(&b, ev);
+ 			banner(UI_BANNER_RESULT, false, ev->id, title, NULL);
++		} else if (ev->index == UI_MSG_SENT_NO_KEY) {
++			// Encryption on and no key for the channel's data: nothing went (docs/spec/dmr-data.md 14)
++			sb_str(&b, TR(SHARE_BANNER_NOT_SENT_TO, "Not sent to "));
++			station(&b, ev);
++			banner(UI_BANNER_RESULT, true, ev->id, title,
++				TR(MSG_BANNER_NO_KEY, "Encryption on: no key for messages"));
+ 		} else {
+ 			sb_str(&b, TR(BANNER_NO_ANSWER_FROM, "No answer from "));
+ 			station(&b, ev);
+diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
+index dfa36b8..5664641 100644
+--- a/core/ui/ui_menus.c
++++ b/core/ui/ui_menus.c
+@@ -878,7 +878,7 @@ static void msgs_item(uint16_t i, ui_item_t *it)
+ 	else
+ 		sb_u32(&b, m.src, 1);
+ 	sb_str(&b, ": ");
+-	sb_str(&b, m.text);
++	sb_str(&b, m.no_key ? TR(MSG_BODY_ENCRYPTED_NO_KEY, "Encrypted message: no key") : m.text);
+ 	ui_sb_age(it->value, sizeof it->value, m.age_ms);
+ 	it->flags |= UI_ITEM_PREVIEW;	// the start of the message: cut at its end
+ 	if (m.unread)
+@@ -1096,8 +1096,13 @@ static const char *msg_body(void)
+ 		sb_u32(&b, m.src, 1);
+ 	sb_str(&b, ", ");
+ 	sb_age_long(&b, m.age_ms);
++	// It came encrypted and we read it with our key (docs/spec/dmr-data.md 14)
++	if (m.encrypted && !m.no_key) {
++		sb_str(&b, ", ");
++		sb_str(&b, TR(MSG_BODY_ENCRYPTED, "encrypted"));
++	}
+ 	sb_chr(&b, '\n');
+-	sb_str(&b, m.text);
++	sb_str(&b, m.no_key ? TR(MSG_BODY_ENCRYPTED_NO_KEY, "Encrypted message: no key") : m.text);
+ 	return message_buffer;
+ }
+ 
+diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
+index ebdd5c0..fa89088 100644
+--- a/core/ui/ui_svc.h
++++ b/core/ui/ui_svc.h
+@@ -252,11 +252,14 @@ void ui_svc_volume_hold(bool hold);
+ 
+ // --- Messages and signaling (dmr-data) ---
+ #define UI_MSG_TEXT_MAX	143
++#define UI_MSG_SENT_NO_KEY	2	// UI_EV_MESSAGE_SENT's index: not sent, encryption on and no key (dmr-data.md 14)
+ typedef struct {
+ 	uint32_t src;		// sender (or, for sent ones, recipient)
+ 	bool group;		// sent to a talkgroup
+ 	bool unread;
+ 	bool sent;		// one we sent
++	bool encrypted;		// came encrypted (decrypted with our key, or not: no_key)
++	bool no_key;		// encrypted with a key we don't have: no text (docs/spec/dmr-data.md 14)
+ 	uint32_t age_ms;	// how long ago
+ 	char name[17];		// sender's name if known
+ 	char text[UI_MSG_TEXT_MAX + 1];
+diff --git a/core/ui/ui_svc_data.c b/core/ui/ui_svc_data.c
+index eb05ff5..9b525e0 100644
+--- a/core/ui/ui_svc_data.c
++++ b/core/ui/ui_svc_data.c
+@@ -50,6 +50,8 @@ bool ui_svc_msg_get(uint16_t i, ui_msg_t *out)
+ 	out->src = m.src;
+ 	out->group = m.group;
+ 	out->unread = m.unread;
++	out->encrypted = m.privacy != DMR_DATA_CLEAR;
++	out->no_key = m.privacy == DMR_DATA_NO_KEY;
+ 	out->age_ms = hal_millis() - m.receivedAt;
+ 	contact_name(m.src, false, out->name, sizeof out->name);
+ 	strncpy(out->text, m.text, UI_MSG_TEXT_MAX);
+@@ -136,6 +138,11 @@ void ui_svc_poll(void)
+ 		ev.ok = d.kind == DMR_DATA_EV_SMS_SENT;
+ 		ev.index = (ev.ok && !sms_send_confirmed()) ? 1 : 0;	// on air, but nothing confirms delivery
+ 		break;
++	case DMR_DATA_EV_SMS_NO_KEY:
++		ev.kind = UI_EV_MESSAGE_SENT;
++		ev.ok = false;
++		ev.index = UI_MSG_SENT_NO_KEY;	// not sent: encryption on, no key for the channel's data
++		break;
+ 	case DMR_DATA_EV_CALL_ALERT:
+ 		ev.kind = UI_EV_CALL_ALERT;
+ 		break;
+diff --git a/docs/build-config.md b/docs/build-config.md
+index e16d845..e32d7dd 100644
+--- a/docs/build-config.md
++++ b/docs/build-config.md
+@@ -150,6 +150,7 @@ below are for an STM32F4 radio.
+ | `CONFIG_M17_HIFI_DEC` | = M17 | M17 receive through the high-fidelity Codec 2 decoder (`core/codec2/codec2_hifi_3200_dec.c`, `docs/spec/m17.md` 6.1): the reference decoder's steps in integers, matching the floating-point decoder's output to about 55 dB SNR. Off, the smaller fixed-point spectral synthesis decoder in `codec2_fixed_3200.c` decodes instead (about 6 dB SNR against the reference, 1.5 to 2 dB quieter, half the decode time). About 18 KB more flash and 11 KB more of the codec's arena (its lookup tables, copied to RAM), inside `M17_VOICE_ARENA`. The encoder is the same either way. Needs `M17` |
+ | `CONFIG_DSTAR_TX_EQ` | = DSTAR | Selectable microphone tone shaping before the D-STAR encoder: Normal, Low cut or Bright (`docs/spec/radio-features.md` 3.6). Normal preserves the existing signal path. Off removes the filter and its menu row. Needs `DSTAR`. |
+ | `CONFIG_AIR_AES` | `CONFIG_AIR` | AES-256 voice encryption of the air modes: a P25 or NXDN channel names a key of the radio's keyring (`core/crypto`, [air-encryption.md](spec/air-encryption.md)). Needs P25 or NXDN |
++| `CONFIG_DMR_DATA_PRIVACY` | `CONFIG_AIR_AES` and `CONFIG_DMR_PRIVACY` | DMR data on an encrypted channel goes encrypted with the voice's algorithm and key (AES-256, AES-128, Enhanced Privacy), or not at all without one; received encrypted data is read with the keyring; no talker alias or GPS Info in encrypted calls ([dmr-data.md](spec/dmr-data.md) 14). Needs AIR_AES and DMR_PRIVACY |
+ | `CONFIG_P25_DES` | Board default, otherwise `n` | Legacy DES-OFB voice in conventional P25 memory channels. Needs P25 and AIR_AES. Set the channel's key in the CPS |
+ | `CONFIG_AIR_RAW` | n | diagnostics: debug link commands that open an air interface session and move raw symbols and tap samples, for bench tests (`docs/spec/debuglink.md`). Needs P25 or NXDN (an air-framed mode) and DEBUGLINK |
+ | `CONFIG_SFR` | = DMR (n where the modem can't) | single frequency repeater: MMDVM SFR (the hotspot, duplex with RX = TX) and Standalone SFR (the repeater and user roles of a channel, `docs/spec/sfr.md`) |
+diff --git a/docs/spec/air-encryption.md b/docs/spec/air-encryption.md
+index 3f7851a..4db74b0 100644
+--- a/docs/spec/air-encryption.md
++++ b/docs/spec/air-encryption.md
+@@ -254,6 +254,7 @@ algorithms share the burst-position and late-entry checks and use separate keyri
+ | Late-entry MI | Each superframe's AMBE frames carry the NEXT superframe's MI in their least significant bits (four per frame): three Golay(24,12) words hold the 32-bit MI and a 4-bit CRC (x^4 + x + 1, inverted). Bursts A-C carry the words' first halves, D-F the second halves |
+ | RX | A PI header with our key ID starts the keystream; another key ID or algorithm stops it, and the call is not played. Superframes lost are counted by the modem's slot counter (up to 64); a call back after a fade keeps its keystream. A frame that is silence on air, or whose C0 word fails, plays as silence. Late entry: a call joined after its PI header starts from burst F's single block (the configured algorithm and key ID) and the superframe's MI fragments, from the next superframe on; the superframe the fragments came in stays silent. A single block with another key ID or algorithm, or none, leaves the call unplayed |
+ | No key | The key ID set and no keyring key for it: calls with that key ID are not played and PTT is refused |
++| Data | Text, position and other packets on the channel go encrypted with the same algorithm and key, and the calls carry no talker alias or GPS Info ([dmr-data.md](dmr-data.md) 14) |
+ 
+ AES-256 was checked against a public recording over 10 superframes. For AES-128, a stock radio report supplied
+ ALG 0x24, key ID 98 and the PI and late-entry parameters. The host tests compare the derived keystream with OpenSSL
+diff --git a/docs/spec/dmr-data.md b/docs/spec/dmr-data.md
+index 0fee726..728921e 100644
+--- a/docs/spec/dmr-data.md
++++ b/docs/spec/dmr-data.md
+@@ -24,6 +24,7 @@ already decoded), `docs/spec/gotchas.md` 3.6-3.9, 5, 7, 14.1.
+ | `CONFIG_DMR_EMERGENCY` | the emergency alarm CSBK, sent and heard (`dmr-emergency.md`; the rest of the emergency is in the radio core) |
+ | `CONFIG_DMR_DATA_CORE` | derived, on when any of the above is: the packet data core (`core/dmr/dmrData.c`), the service, confirmed data both ways (12) |
+ | `CONFIG_DMR_UDP_COMPRESS` | compressed UDP/IPv4 headers (SAP 3) on transmit (11) |
++| `CONFIG_DMR_DATA_PRIVACY` | derived, on with `CONFIG_AIR_AES` and `CONFIG_DMR_PRIVACY`: our data encrypted on an encrypted channel, received data read with the keyring (14) |
+ 
+ All default to on with DMR (`CONFIG_DMR_TMS` follows `CONFIG_DMR_SMS`). A feature switched off is compiled out of the service (`if (!CONFIG_...)` guards,
+ the linker drops what is unused); its API calls return false. With all five off nothing of the data path is built,
+@@ -814,7 +815,13 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
+   the mailbox; ETSI IP text (the builder's octets, the decoder with and without a byte order mark, ours by default,
+   received, confirmed, group, duplicates, a stored TMS default), the passthrough table above. Built a second time
+   with `CONFIG_DMR_TMS=0` (`dmrDataServiceTestNoTms`): a TMS heard is neither kept nor ACKed, confirmed still gets
+-  its response, TMS sends are refused.
++  its response, TMS sends are refused. Built a third time with data privacy on (`dmrDataServiceTestPrivacy`, 14):
++  text on an encrypted channel goes encrypted (unconfirmed, confirmed, ETSI short data as ETSI IP), encryption on
++  without a key fails it with nothing on air and refuses a position answer, received ones are read with the key, one
++  with another key is kept without its text (once a minute a sender), clear ones still read.
++- `tests/host/dmrDataPrivacyTest.c` (14): a public Hytera ARC4 capture decrypted (and our keystream equal to its
++  blocks), another key ID not; our packets with AES-256, AES-128 and ARC4 read back, a new MI each packet, the header's
++  fields; a confirmed retry with the same MI; blocked and refused formats.
+ - `tests/host/dmrDataChainTest.c`: end to end through the real slot engine (a model of the chip's receive reports
+   and its page 2 / 0x40 / 0x50 writes), the real call stack and the service: call alert in and its ack out (CRC
+   with CRC_MCU_Control), TMS in at rate 1/2, 3/4 and 1 and its ACK packet out, our radio check out and its answer
+@@ -838,3 +845,48 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
+   (12.8): the largest datagram each way, the receiver's limit and one block more; one octet more to the air and the
+   ICMP reply to the host on firmware with a narrower air MTU only. The
+   bench board sends UDP with a `bench_tx` `data --udp-port` job.
++
++## 14. Data privacy (`CONFIG_DMR_DATA_PRIVACY`)
++
++On a DMR channel with encryption on, our data goes encrypted with the algorithm and key the channel's voice uses, and
++nothing of ours goes clear: text messages, position answers and reports (LRRP), ARS, the IP gateway's packets. A radio
++with the same key in its keyring reads it, as it plays the voice. Others see the IDs, the algorithm, the key ID and
++the MI; the rest is noise. Status: host-tested; not yet checked on air, and checked against another maker's radio only
++for ARC4 (14.2).
++
++Sources: ETSI TS 102 361-1 9.2.9 (the proprietary header), 9.2.6 to 9.2.10 (the headers, blocks and CRCs as for any
++packet); the layout of the public captures in dmrgo (MIT, `privacy/data.go`, `testdata/data-rc4.txt`: a Hytera radio
++sending ARC4 encrypted data); the keystreams of [air-encryption.md](air-encryption.md) 8.
++
++| Item | Rule |
++|---|---|
++| Which channels | DMR, privacy (the channel's or the radio's) AES-256, AES-128 or Enhanced Privacy: the voice's algorithm and key ID, the key from the keyring |
++| Data header | The packet's own (unconfirmed or confirmed) with SAP 9, proprietary; Blocks to Follow counts the privacy header too |
++| Privacy header | One burst after it, data type 6 (data header): the user data's SAP and DPF 15; MFID 0x10; the algorithm's low 3 bits in bits 6-4 and 1 (encrypted) in bits 3-0; the key ID; two zero octets; the 32-bit MI; CRC-CCITT masked 0xCC |
++| User data | The packet's octets (its IP header and all) XORed with the keystream; the pad octets and the CRC-32 stay clear, the CRC-32 covers the encrypted octets |
++| ARC4 (Enhanced Privacy, 0x21) | The 5 key octets, then the MI big-endian; the first 256 output octets discarded |
++| AES-128 (0x24), AES-256 (0x25) | As for voice: the IV is the MI and 96 more bits of its LFSR, OFB, the first block discarded |
++| MI | From `air_nonce()`, never 0, a new one each packet. A confirmed packet's retries send the same privacy header and MI as its first try |
++| Size | One burst fewer for the user data (a packet that no longer fits goes as it would without it: refused, or unconfirmed) |
++| Short data, UDT | Defined short data and UDT have no room for the header: a text in the ETSI short data format goes as ETSI IP text (5.3), a UDT location is refused |
++| Calls | No talker alias and no GPS Info in the embedded LC of the channel's calls: they would go clear beside encrypted voice |
++| No key | Encryption on without a data form (Basic Privacy) or without the key: nothing of ours goes. A text fails at once (`DMR_DATA_EV_SMS_NO_KEY`: "Not sent to ...", "Encryption on: no key for messages"), position answers and ARS wait for a channel they can go on |
++| Clear | CSBK signaling (call alert, radio check, the emergency alarm) and the link layer's responses (ACK, NACK) carry no user data and go as ever, as the voice's headers do |
++| Receive | The inner SAP from the privacy header; the keyring key of its algorithm and key ID decrypts it, whatever our channel's setting. Without one the packet is not read: one to us shows in Messages as "Encrypted message: no key" (one a minute from a sender), a confirmed one is still ACKed (the link layer comes first), nothing goes to the PC, LRRP or APRS |
++| Marked | A message that came encrypted and was read shows "encrypted" after its time |
++
++### 14.1 What the user sees
++
++<img src="../ux/screens/240x320/message_encrypted.png" width="200" alt="A message read with our key: From Q1ABC Joe, encrypted">
++<img src="../ux/screens/240x320/message_no_key.png" width="200" alt="Encrypted message: no key">
++<img src="../ux/screens/240x320/banner_message_not_sent_no_key.png" width="200" alt="Not sent to Q1ABC Joe: Encryption on, no key for messages">
++
++### 14.2 Not verified
++
++- ARC4: our packet's keystream and the receive path match the Hytera capture (`dmrDataPrivacyTest`). The capture
++  shows the layout every maker's radio uses for it; a MOTOTRBO radio's own data was not captured.
++- AES-128 and AES-256: no public capture of another maker's encrypted data. The keystream is the voice's, under the
++  same header; another maker may start it elsewhere. DM-32 to DM-32 on this firmware is what the design is for.
++- On air: not yet. Two radios with the key, one without, and an SDR are the test: text, position request, ARS.
++- A radio without the key ACKs a confirmed packet before it finds it can't read it, so the sender's "Delivered" means
++  the radio got it, not that it was read.
+diff --git a/docs/user/10-messages-and-signaling.md b/docs/user/10-messages-and-signaling.md
+index 63e79de..7e6b091 100644
+--- a/docs/user/10-messages-and-signaling.md
++++ b/docs/user/10-messages-and-signaling.md
+@@ -105,6 +105,22 @@ formats, whatever the setting. A reply to a DMR inbox message uses DMR.
+ If your radio was set up before ETSI became the default and its data settings were saved, it keeps sending Motorola
+ messages until you change the setting.
+ 
++## Encrypted channels
++
++On a DMR channel with AES-256, AES-128 or Enhanced Privacy, your messages go encrypted with the channel's key, the
++same as your voice. So do your location answers and reports (LRRP) and your registration (ARS). Radios with the same
++key read them. Other radios see only that something was sent, and by whom (the IDs aren't encrypted, as with voice).
++Your calls on such a channel don't send your talker alias or GPS position either.
++
++- A message that came encrypted and that your radio could read shows **encrypted** after its time.
++- One encrypted with a key your radio doesn't have shows as **Encrypted message: no key**.
++- With Basic Privacy, or with a key ID whose key isn't in the radio, nothing is sent: a message ends at once with
++  **Not sent to ...**, **Encryption on: no key for messages**. Basic Privacy can't encrypt data.
++- An ETSI short message goes as an ETSI message on an encrypted channel. Short data can't be encrypted.
++- Delivery confirmation means the other radio received the message, not that it had the key to read it.
++
++Encrypted messages work between DM-32s running this firmware. Other makers' radios may not read them.
++
+ ## Call alert
+ 
+ A call alert pages another radio. It rings there, even when that radio's user isn't listening to your talkgroup.
+diff --git a/docs/ux/screens/240x320/banner_message_no_key.png b/docs/ux/screens/240x320/banner_message_no_key.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..273155358ab5d1d9fe23dc6b3dfd446921f1fd4e
+GIT binary patch
+literal 4441
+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
+OBC)*;v8n-XJ^D9yW{)}m
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320/banner_message_not_sent_no_key.png b/docs/ux/screens/240x320/banner_message_not_sent_no_key.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..2e37de8112ae0fec8840e0fd41ba0efe3d234b07
+GIT binary patch
+literal 4534
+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
+YU!I3Tpr^i(|Li?S2N(M);L@Fc0aj?VHvj+t
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320/message_encrypted.png b/docs/ux/screens/240x320/message_encrypted.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..7b5cf27211322925f7dfb9b95bd9a565654b5c32
+GIT binary patch
+literal 3665
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320/message_no_key.png b/docs/ux/screens/240x320/message_no_key.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..e195a6de50b78da86325172712f33783df914f9c
+GIT binary patch
+literal 3348
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320/messages_encrypted.png b/docs/ux/screens/240x320/messages_encrypted.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..1e4f021bc3ea4e5a57675e62512208b3071fd69c
+GIT binary patch
+literal 3535
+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
+bmkch?MIT-|a5BK)Z+h*oLagh+w^RQO$El8r
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320i10x5/banner_message_no_key.png b/docs/ux/screens/240x320i10x5/banner_message_no_key.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..a7a90d89f0db2bb19e4e16ce8a5df11f81fe38fb
+GIT binary patch
+literal 4963
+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
+Haf|&QV#}Bw
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320i10x5/banner_message_not_sent_no_key.png b/docs/ux/screens/240x320i10x5/banner_message_not_sent_no_key.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..732912984483def24971a9d4698aa66ae6b9ffd3
+GIT binary patch
+literal 5057
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320i10x5/message_encrypted.png b/docs/ux/screens/240x320i10x5/message_encrypted.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..882c5e86c778fd1e90eb48c562b28c2f33aeba01
+GIT binary patch
+literal 4196
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320i10x5/message_no_key.png b/docs/ux/screens/240x320i10x5/message_no_key.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..96a900f1572e1307499c67ecc557dcda4478c61c
+GIT binary patch
+literal 3853
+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
+
+literal 0
+HcmV?d00001
+
+diff --git a/docs/ux/screens/240x320i10x5/messages_encrypted.png b/docs/ux/screens/240x320i10x5/messages_encrypted.png
+new file mode 100644
+index 0000000000000000000000000000000000000000..0113b29a8d0405b713daba11dd5c00de0a838709
+GIT binary patch
+literal 3633
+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
+bz<lq}T@3l<uVU{1e=Bf%XIP!>m3#jOi6y=j
+
+literal 0
+HcmV?d00001
+
+diff --git a/tests/host/Makefile b/tests/host/Makefile
+index 31ed66d..e1110ef 100644
+--- a/tests/host/Makefile
++++ b/tests/host/Makefile
+@@ -88,6 +88,14 @@ TESTS   += dmrDataServiceTestNoTms
+ dmrDataServiceTestNoTms: $(SVC) $(CORE)/dmr/dmrDataService.c $(CORE)/dmr/dmrDataService.h $(CORE)/dmr/dmr_data_api.h
+ 	$(CC) $(CFLAGS) -DCONFIG_DMR_TMS=0 -o $@ $(SVC) -lm
+ 
++# The same with data privacy on (CONFIG_DMR_DATA_PRIVACY, docs/spec/dmr-data.md 14): our data encrypted on an encrypted
++# channel, nothing sent without its key, received ones read with the keyring
++TESTS   += dmrDataServiceTestPrivacy
++dmrDataServiceTestPrivacy: $(SVC) $(CORE)/dmr/dmrDataService.c $(CORE)/dmr/dmrDataService.h $(CORE)/dmr/dmr_data_api.h \
++		$(CORE)/dmr/dmrAes.c $(CORE)/dmr/dmrAes.h
++	$(CC) $(CFLAGS) -DCONFIG_P25=1 -DCONFIG_AIR_AES=1 -o $@ $(SVC) $(CORE)/dmr/dmrAes.c $(CORE)/crypto/aes256.c \
++		$(CORE)/crypto/air_nonce.c $(CORE)/dmr/ambe/ambeFec.c -lm
++
+ # LRRP on its own: request decoding (malformed and mutated too), the answers' bounds, the distance
+ TESTS   += lrrpTest
+ lrrpTest: lrrpTest.c fuzz.h $(CORE)/dmr/dmrLrrp.c $(CORE)/dmr/dmrLrrp.h $(CORE)/dmr/call/dmr_lc.c $(CORE)/dmr/fec/dmrFec.c
+@@ -299,9 +307,11 @@ run: $(TESTS)
+ 	./dmrDataTest > dmrDataTest.out; status=$$?; grep -E "^(FAIL|# (PASSED|FAILED))" dmrDataTest.out; exit $$status
+ 	./dmrDataServiceTest
+ 	./dmrDataServiceTestNoTms
++	./dmrDataServiceTestPrivacy
+ 	./hotspotDataTest
+ 	./hotspotUplinkTest
+ 	./dmrPrivacyTest
++	./dmrDataPrivacyTest
+ 	./lrrpTest
+ 	./airQueueTest
+ 	./fecTest | tail -1
+@@ -1143,6 +1153,12 @@ dmrCallTestAes: $(CALL) $(AESCALL) $(wildcard $(CORE)/dmr/call/*.h $(CORE)/dmr/d
+ dmrAesTest: dmrAesTest.c $(CORE)/dmr/dmrAes.c $(CORE)/dmr/dmrAes.h $(CORE)/crypto/aes256.c $(CORE)/dmr/ambe/ambeFec.c
+ 	$(CC) $(CFLAGS) -Wshadow -DCONFIG_P25=1 -DCONFIG_AIR_AES=1 -o $@ dmrAesTest.c $(CORE)/dmr/dmrAes.c $(CORE)/crypto/aes256.c $(CORE)/dmr/ambe/ambeFec.c
+ 
++# DMR data privacy (docs/spec/dmr-data.md 14): the privacy header and the encrypted user data, against a real capture
++TESTS   += dmrDataPrivacyTest
++PRIVDATA := $(DATA) $(CORE)/dmr/dmrAes.c $(CORE)/crypto/aes256.c $(CORE)/crypto/air_nonce.c $(CORE)/dmr/ambe/ambeFec.c
++dmrDataPrivacyTest: dmrDataPrivacyTest.c $(PRIVDATA) $(CORE)/dmr/dmrData.h $(CORE)/dmr/dmrAes.h
++	$(CC) $(CFLAGS) -Wshadow -DCONFIG_P25=1 -DCONFIG_AIR_AES=1 -o $@ dmrDataPrivacyTest.c $(PRIVDATA)
++
+ run: run-call
+ run-call: dmrCallTest dmrCallTestAes dmrAesTest
+ 	./dmrCallTest
+diff --git a/tests/host/dmrDataPrivacyTest.c b/tests/host/dmrDataPrivacyTest.c
+new file mode 100644
+index 0000000..e628723
+--- /dev/null
++++ b/tests/host/dmrDataPrivacyTest.c
+@@ -0,0 +1,274 @@
++// SPDX-License-Identifier: GPL-3.0-or-later
++// Copyright (c) 2026 DISKONNECTD-DEV
++// DMR data privacy (core/dmr/dmrData.c, docs/spec/dmr-data.md 14): the privacy header and the encrypted user data on
++// send and receive, with each of the keyring's algorithms, against a real capture, and the blocked case.
++//
++// The capture is the encrypted text message of a Hytera radio (DMRA ARC4, key 1234567890, key ID 1, MI 0C01A418) that
++// the dsd-fme author posted on lwvmobile/dsd-fme issue 372, as dmrgo's tests carry it (v2/privacy/testdata/data-rc4.txt,
++// MIT): its first header, privacy header and rate 1/2 blocks, and the user data with the key.
++#include <assert.h>
++#include <stdio.h>
++#include <string.h>
++#include "dmr/dmrData.h"
++#include "dmr/dmrAes.h"
++
++static void unhex(const char *s, uint8_t *out, unsigned n)
++{
++	for (unsigned i = 0; i < n; i++) {
++		unsigned x;
++		assert(sscanf(s + 2 * i, "%2x", &x) == 1);
++		out[i] = (uint8_t)x;
++	}
++}
++
++// The receive lookup: one key of one algorithm and key ID, or none
++static struct { bool have; uint8_t alg, kid; uint8_t key[DMR_DATA_CIPHER_KEY_MAX]; } rxKey;
++
++static bool lookup(uint8_t alg, uint8_t kid, uint8_t key[DMR_DATA_CIPHER_KEY_MAX])
++{
++	if (!rxKey.have || alg != rxKey.alg || kid != rxKey.kid)
++		return false;
++	memcpy(key, rxKey.key, DMR_DATA_CIPHER_KEY_MAX);
++	return true;
++}
++
++static void setRxKey(uint8_t alg, uint8_t kid, const uint8_t *key, unsigned len)
++{
++	memset(&rxKey, 0, sizeof rxKey);
++	rxKey.have = key != NULL;
++	rxKey.alg = alg;
++	rxKey.kid = kid;
++	if (key)
++		memcpy(rxKey.key, key, len);
++}
++
++static void setTxCipher(uint8_t alg, uint8_t kid, const uint8_t *key, unsigned len)
++{
++	dmrDataCipher_t c = { .alg = alg, .kid = kid };
++	memcpy(c.key, key, len);
++	dmrDataSetTxCipher(&c);
++}
++
++// The bursts of one transmission into the receiver; the last result
++static dmrDataRxResult_t feed(const dmrBurst_t *b, int n)
++{
++	dmrDataRxResult_t r = DMR_DATA_RX_NONE;
++	for (int i = 0; i < n; i++)
++		r = dmrDataRxBurst(&b[i]);
++	return r;
++}
++
++static uint32_t pheadMi(const dmrBurst_t *b)
++{
++	return (uint32_t)b->payload[6] << 24 | (uint32_t)b->payload[7] << 16 | (uint32_t)b->payload[8] << 8 | b->payload[9];
++}
++
++static const uint8_t aes256Key[32] = {
++	0x3A, 0xF8, 0xC9, 0x6E, 0x21, 0xBE, 0xFD, 0xE9, 0x27, 0xEE, 0x1D, 0x03, 0xDF, 0x53, 0xCF, 0xA7,
++	0x01, 0x51, 0x6B, 0x06, 0x42, 0xAC, 0x7B, 0x38, 0x64, 0x35, 0x49, 0xE2, 0xBE, 0x79, 0x84, 0x0E,
++};
++static const uint8_t aes128Key[16] = {
++	0x37, 0x33, 0x74, 0xAB, 0xE8, 0xE9, 0xD1, 0x3A, 0xA9, 0x09, 0x00, 0xB9, 0xA3, 0x10, 0x16, 0x64,
++};
++static const uint8_t arc4Key[5] = { 0x12, 0x34, 0x56, 0x78, 0x90 };
++
++// A real radio's encrypted packet decrypts to its published user data, SAP 3 from the privacy header; without the key
++// it stays encrypted and says so; our ARC4 data keystream is the radio's
++static void captureTest(void)
++{
++	static const char *const blocks[6] = {
++		"D57A95611F2084CCA0ADD818", "5CF02586BC863A4603BF2094", "761B004399379AD407275A26",
++		"9DE790266FAEB39BBC31802D", "952F936CFB48C2C1B3A0C19F", "B7C3C90000000000FA3BB785",
++	};
++	static const char plainHex[] = "0A0002010100540065007300740020004D00650073007300610067006500200048007900740065007200610020"
++					  "0074006F00200044005300440046004D0045";
++	uint8_t plain[sizeof plainHex / 2];
++	dmrBurst_t b[8];
++
++	unhex(plainHex, plain, sizeof plain);
++	memset(b, 0, sizeof b);
++	b[0].dataType = DMR_TYPE_DATA_HEADER;
++	unhex("82950000010003E88700C7EE", b[0].payload, 12);
++	b[1].dataType = DMR_TYPE_DATA_HEADER;
++	unhex("3F10110100000C01A4186360", b[1].payload, 12);
++	for (int i = 0; i < 6; i++) {
++		b[2 + i].dataType = DMR_TYPE_RATE_1_2;
++		unhex(blocks[i], b[2 + i].payload, 12);
++	}
++	for (int i = 0; i < 8; i++)
++		b[i].length = 12;
++
++	dmrDataSetKeyLookup(lookup);
++	setRxKey(DMR_ARC4_ALG, 1, arc4Key, sizeof arc4Key);
++	dmrDataRxReset();
++	assert(feed(b, 8) == DMR_DATA_RX_PACKET);
++	assert(dmrDataRxPacket.privacy == DMR_DATA_DECRYPTED);
++	assert(dmrDataRxPacket.sap == DMR_SAP_UDPIP_COMPRESSION);
++	assert(dmrDataRxPacket.group && dmrDataRxPacket.dst == 1 && dmrDataRxPacket.src == 1000);
++	assert(dmrDataRxPacket.length == sizeof plain);
++	assert(memcmp(dmrDataRxPacket.data, plain, sizeof plain) == 0);
++
++	// Our ARC4 data keystream on the published user data gives the radio's encrypted octets
++	uint8_t enc[sizeof plain];
++	memcpy(enc, plain, sizeof enc);
++	assert(dmrDataCipherXor(DMR_ARC4_ALG, arc4Key, 0x0C01A418, enc, sizeof enc));
++	for (unsigned i = 0; i < sizeof enc; i++)
++		assert(enc[i] == b[2 + i / 12].payload[i % 12]);
++
++	// Another key ID: no key of ours, the user data as it came
++	setRxKey(DMR_ARC4_ALG, 2, arc4Key, sizeof arc4Key);
++	dmrDataRxReset();
++	assert(feed(b, 8) == DMR_DATA_RX_PACKET);
++	assert(dmrDataRxPacket.privacy == DMR_DATA_NO_KEY);
++	assert(dmrDataRxPacket.sap == DMR_SAP_UDPIP_COMPRESSION);
++	assert(memcmp(dmrDataRxPacket.data, enc, sizeof enc) == 0);
++	printf("captureTest passed\n");
++}
++
++// Unconfirmed: the header says SAP 9 and counts the privacy header, the privacy header carries the user data's SAP,
++// the algorithm, the key ID and a fresh MI, and the receiver with the key gets the user data back
++static void roundTrip(uint8_t alg, uint8_t kid, const uint8_t *key, unsigned keyLen)
++{
++	static const char text[] = "Meet at the north gate at 0600. Bring the spare batteries.";
++	dmrBurst_t out[DMR_DATA_MAX_BURSTS], again[DMR_DATA_MAX_BURSTS];
++	int clear, n;
++
++	dmrDataSetTxCipher(NULL);
++	assert(!dmrDataTxPrivate());
++	clear = dmrDataBuildPacket(DMR_DPF_UNCONFIRMED, DMR_SAP_IP, false, 1234, 5678, (const uint8_t *)text,
++				   (int)sizeof text, DMR_TYPE_RATE_1_2, 0, out, DMR_DATA_MAX_BURSTS);
++	assert(clear > 0);
++	assert(dmrDataPacketBursts((int)sizeof text, DMR_TYPE_RATE_1_2) == clear);
++
++	setTxCipher(alg, kid, key, keyLen);
++	assert(dmrDataTxPrivate());
++	n = dmrDataBuildPacket(DMR_DPF_UNCONFIRMED, DMR_SAP_IP, false, 1234, 5678, (const uint8_t *)text,
++			       (int)sizeof text, DMR_TYPE_RATE_1_2, 0, out, DMR_DATA_MAX_BURSTS);
++	assert(n == clear + DMR_DATA_PRIVACY_BURSTS);
++	assert(dmrDataPacketBursts((int)sizeof text, DMR_TYPE_RATE_1_2) == n);
++	assert((out[0].payload[1] >> 4) == DMR_SAP_PROPRIETARY);
++	assert((out[0].payload[8] & 0x7F) == n - 1);	// the privacy header is one of the blocks to follow
++	assert(out[1].dataType == DMR_TYPE_DATA_HEADER);
++	assert(out[1].payload[0] == ((DMR_SAP_IP << 4) | DMR_DPF_PROPRIETARY));
++	assert(out[1].payload[1] == DMR_FID_MOTOROLA);
++	assert(out[1].payload[2] == (((alg & 0x07) << 4) | 0x01));
++	assert(out[1].payload[3] == kid);
++	assert(pheadMi(&out[1]) != 0);
++	assert(memcmp(out[2].payload, text, 12) != 0);	// the text isn't on air
++
++	// A second packet: another MI, other octets on air
++	int m = dmrDataBuildPacket(DMR_DPF_UNCONFIRMED, DMR_SAP_IP, false, 1234, 5678, (const uint8_t *)text,
++				   (int)sizeof text, DMR_TYPE_RATE_1_2, 0, again, DMR_DATA_MAX_BURSTS);
++	assert(m == n);
++	assert(pheadMi(&again[1]) != pheadMi(&out[1]));
++	assert(memcmp(again[2].payload, out[2].payload, 12) != 0);
++
++	dmrDataSetKeyLookup(lookup);
++	setRxKey(alg, kid, key, keyLen);
++	dmrDataRxReset();
++	assert(feed(out, n) == DMR_DATA_RX_PACKET);
++	assert(dmrDataRxPacket.privacy == DMR_DATA_DECRYPTED);
++	assert(dmrDataRxPacket.sap == DMR_SAP_IP);
++	assert(dmrDataRxPacket.length == sizeof text);
++	assert(memcmp(dmrDataRxPacket.data, text, sizeof text) == 0);
++
++	// No key: the receiver says so and shows nothing of the text
++	setRxKey(alg, kid, NULL, 0);
++	dmrDataRxReset();
++	assert(feed(out, n) == DMR_DATA_RX_PACKET);
++	assert(dmrDataRxPacket.privacy == DMR_DATA_NO_KEY);
++	assert(memcmp(dmrDataRxPacket.data, text, sizeof text) != 0);
++
++	// The other way: a clear packet is still read as it came
++	dmrDataSetTxCipher(NULL);
++	clear = dmrDataBuildPacket(DMR_DPF_UNCONFIRMED, DMR_SAP_IP, false, 1234, 5678, (const uint8_t *)text,
++				   (int)sizeof text, DMR_TYPE_RATE_1_2, 0, out, DMR_DATA_MAX_BURSTS);
++	dmrDataRxReset();
++	assert(feed(out, clear) == DMR_DATA_RX_PACKET);
++	assert(dmrDataRxPacket.privacy == DMR_DATA_CLEAR && dmrDataRxPacket.sap == DMR_SAP_IP);
++	assert(memcmp(dmrDataRxPacket.data, text, sizeof text) == 0);
++	printf("roundTrip alg 0x%02X passed\n", alg);
++}
++
++// Confirmed: a selective retry carries the privacy header again with the first try's MI, so the blocks it resends fit
++// in with the ones held
++static void confirmedRetry(void)
++{
++	uint8_t pdu[100];
++	dmrBurst_t first[DMR_DATA_MAX_BURSTS], retry[DMR_DATA_MAX_BURSTS];
++
++	for (unsigned i = 0; i < sizeof pdu; i++)
++		pdu[i] = (uint8_t)(i * 7 + 3);
++	setTxCipher(DMR_AES_ALG, 9, aes256Key, sizeof aes256Key);
++	int total = dmrDataConfirmedBlocks((int)sizeof pdu, DMR_TYPE_RATE_1_2);
++	int n = dmrDataBuildConfirmed(DMR_SAP_IP, 1234, 5678, pdu, (int)sizeof pdu, DMR_TYPE_RATE_1_2, 3, true, 0, 0,
++				      first, DMR_DATA_MAX_BURSTS);
++	assert(n == 2 + total);
++	assert((first[0].payload[1] >> 4) == DMR_SAP_PROPRIETARY);
++	assert((first[0].payload[8] & 0x7F) == total + 1);
++	uint32_t mi = pheadMi(&first[1]);
++
++	// Block 2 arrives damaged: the receiver asks for it
++	first[2 + 2].payload[5] ^= 0x40;
++	dmrDataSetKeyLookup(lookup);
++	setRxKey(DMR_AES_ALG, 9, aes256Key, sizeof aes256Key);
++	dmrDataRxReset();
++	assert(feed(first, n) == DMR_DATA_RX_RETRY);
++
++	int r = dmrDataBuildConfirmed(DMR_SAP_IP, 1234, 5678, pdu, (int)sizeof pdu, DMR_TYPE_RATE_1_2, 3, false, 1ULL << 2, 0,
++				      retry, DMR_DATA_MAX_BURSTS);
++	assert(r == 3);
++	assert((retry[0].payload[8] & 0x80) == 0 && (retry[0].payload[8] & 0x7F) == 2);
++	assert(pheadMi(&retry[1]) == mi);
++	assert(feed(retry, r) == DMR_DATA_RX_PACKET);
++	assert(dmrDataRxPacket.privacy == DMR_DATA_DECRYPTED);
++	assert(dmrDataRxPacket.sap == DMR_SAP_IP);
++	assert(dmrDataRxPacket.length == sizeof pdu);
++	assert(memcmp(dmrDataRxPacket.data, pdu, sizeof pdu) == 0);
++
++	// The next packet's first try draws a new MI
++	n = dmrDataBuildConfirmed(DMR_SAP_IP, 1234, 5678, pdu, (int)sizeof pdu, DMR_TYPE_RATE_1_2, 4, true, 0, 0,
++				  first, DMR_DATA_MAX_BURSTS);
++	assert(n == 2 + total && pheadMi(&first[1]) != mi);
++	printf("confirmedRetry passed\n");
++}
++
++// Encryption on without a data cipher: nothing goes. With a cipher the formats without a privacy header don't go either
++static void blockedTest(void)
++{
++	static const char text[] = "position";
++	dmrBurst_t out[DMR_DATA_MAX_BURSTS];
++	dmrDataLocation_t loc;
++	dmrDataCipher_t blocked = { .blocked = true };
++
++	memset(&loc, 0, sizeof loc);
++	dmrDataSetTxCipher(&blocked);
++	assert(dmrDataTxPrivate());
++	assert(dmrDataBuildPacket(DMR_DPF_UNCONFIRMED, DMR_SAP_IP, false, 1234, 5678, (const uint8_t *)text,
++				  (int)sizeof text, DMR_TYPE_RATE_1_2, 0, out, DMR_DATA_MAX_BURSTS) == 0);
++	assert(dmrDataBuildConfirmed(DMR_SAP_IP, 1234, 5678, (const uint8_t *)text, (int)sizeof text, DMR_TYPE_RATE_1_2, 0,
++				     true, 0, 0, out, DMR_DATA_MAX_BURSTS) == 0);
++	assert(dmrDataBuildEtsiText(false, 1234, 5678, text, false, 0, out, DMR_DATA_MAX_BURSTS) == 0);
++	assert(dmrDataBuildUDTLocation(false, 1234, 5678, &loc, 0, out, DMR_DATA_MAX_BURSTS) == 0);
++
++	setTxCipher(DMR_AES_ALG, 1, aes256Key, sizeof aes256Key);
++	assert(dmrDataBuildEtsiText(false, 1234, 5678, text, false, 0, out, DMR_DATA_MAX_BURSTS) == 0);
++	assert(dmrDataBuildUDTLocation(false, 1234, 5678, &loc, 0, out, DMR_DATA_MAX_BURSTS) == 0);
++
++	dmrDataSetTxCipher(NULL);
++	assert(!dmrDataTxPrivate());
++	assert(dmrDataBuildEtsiText(false, 1234, 5678, text, false, 0, out, DMR_DATA_MAX_BURSTS) > 0);
++	printf("blockedTest passed\n");
++}
++
++int main(void)
++{
++	captureTest();
++	roundTrip(DMR_AES_ALG, 1, aes256Key, sizeof aes256Key);
++	roundTrip(DMR_AES128_ALG, 7, aes128Key, sizeof aes128Key);
++	roundTrip(DMR_ARC4_ALG, 200, arc4Key, sizeof arc4Key);
++	confirmedRetry();
++	blockedTest();
++	printf("dmrDataPrivacyTest: all passed\n");
++	return 0;
++}
+diff --git a/tests/host/dmrDataServiceTest.c b/tests/host/dmrDataServiceTest.c
+index c21180c..8859a51 100644
+--- a/tests/host/dmrDataServiceTest.c
++++ b/tests/host/dmrDataServiceTest.c
+@@ -3,8 +3,10 @@
+ /*
+  * Host unit test for the DMR data service (core/dmr/dmrDataService.c): the reply queue and retried message handling,
+  * CSBK signaling both ways, our SMS with its ACK, ARS registration, LRRP answers with and without a position, the
+- * 400 ms block window, and the dmr_data_api.h mailbox; ETSI IP text, the control station passthrough. Built twice: as
+- * the firmware has it, and with CONFIG_DMR_TMS=0 (dmrDataServiceTestNoTms: TMS heard but neither kept nor ACKed).
++ * 400 ms block window, and the dmr_data_api.h mailbox; ETSI IP text, the control station passthrough. Built three
++ * times: as the firmware has it, with CONFIG_DMR_TMS=0 (dmrDataServiceTestNoTms: TMS heard but neither kept nor ACKed),
++ * and with data privacy on (dmrDataServiceTestPrivacy: our data encrypted on an encrypted channel, docs/spec/dmr-data.md
++ * 14).
+  *
+  *   make -C tests/host
+  *
+@@ -76,6 +78,7 @@ static bool fakeOwnPosition(lrrpPosition_t *position, uint32_t nowMs, void *ctx)
+ #define MAX_SENT	16
+ static struct { char kind; uint32_t dst; uint8_t seq; uint8_t extra; bool group; uint8_t dpf; char text[64]; } sent[MAX_SENT];
+ static char sentText[64];
++static uint8_t sentPrivacy;			// dmrDataPrivacy_t of the last packet the fake transmitter read back
+ static int sentCount = 0;
+ static bool txOpen = false;
+ // The last list as given (the IP tests look at it themselves: decoding here would share the receiver's state)
+@@ -111,6 +114,7 @@ static bool fakeTxStart(const dmrBurst_t *bursts, int count, void *ctx)
+ 
+ 	dmrDataRxReset();
+ 	sentText[0] = '\0';
++	sentPrivacy = DMR_DATA_CLEAR;
+ 	bool group = false;
+ 	uint8_t dpf = 0xFF;
+ 	for (int i = 0; (i < count) && (kind == '?'); i++)
+@@ -125,6 +129,7 @@ static bool fakeTxStart(const dmrBurst_t *bursts, int count, void *ctx)
+ 			dst = dmrDataRxPacket.dst;
+ 			group = dmrDataRxPacket.group;
+ 			dpf = dmrDataRxPacket.dpf;
++			sentPrivacy = dmrDataRxPacket.privacy;
+ 			if (dmrDataRxPacket.dpf == DMR_DPF_RESPONSE)
+ 			{
+ 				kind = 'R';
+@@ -2526,6 +2531,137 @@ static void testTmsOff(void)
+ }
+ #endif
+ 
++#if CONFIG_DMR_DATA_PRIVACY
++#include "../../core/dmr/dmrAes.h"
++
++// Data privacy (docs/spec/dmr-data.md 14): on an encrypted channel our text goes encrypted with the channel's key, as
++// ETSI IP text when the format is defined short data; with encryption on and no key nothing goes ("not sent: no key");
++// received ones are read with our keyring, and one with a key we don't have shows without its text
++#define PRIV_KID	5
++
++static const uint8_t privKey[32] = {
++	0x60, 0x3D, 0xEB, 0x10, 0x15, 0xCA, 0x71, 0xBE, 0x2B, 0x73, 0xAE, 0xF0, 0x85, 0x7D, 0x77, 0x81,
++	0x1F, 0x35, 0x2C, 0x07, 0x3B, 0x61, 0x08, 0xD7, 0x2D, 0x98, 0x10, 0xA3, 0x09, 0x14, 0xDF, 0xF4,
++};
++
++static bool privKeyLookup(uint8_t alg, uint8_t kid, uint8_t key[DMR_DATA_CIPHER_KEY_MAX])
++{
++	if ((alg != DMR_AES_ALG) || (kid != PRIV_KID))
++	{
++		return false;
++	}
++	memcpy(key, privKey, sizeof(privKey));
++	return true;
++}
++
++// The channel's encryption as the radio core hands it over: off, AES-256 with kid, or on without a usable key
++static void privChannel(bool on, uint8_t kid, bool blocked)
++{
++	dmrDataCipher_t c;
++
++	memset(&c, 0, sizeof(c));
++	c.alg = on ? DMR_AES_ALG : 0;
++	c.kid = kid;
++	c.blocked = blocked;
++	memcpy(c.key, privKey, sizeof(privKey));
++	dmrDataSetTxCipher((on || blocked) ? &c : NULL);
++}
++
++static void testDataPrivacy(void)
++{
++	dmrDataMessage_t m;
++	const dmrBurst_t *th;
++
++	dmrDataSetKeyLookup(privKeyLookup);
++	privChannel(true, PRIV_KID, false);
++
++	// Ours, unconfirmed: behind the privacy header (SAP 9), read back with the key
++	reset();
++	settings.ipConfirmed = DMR_IPC_OFF;
++	CHECK(sms_send(RADIO_A, false, "secret", true, DMR_SMS_FORMAT_ETSI_IP));
++	runMainTask(300);
++	CHECK((sentCount == 1) && (sent[0].kind == 'I') && (strcmp(sent[0].text, "secret") == 0));
++	CHECK((sentPrivacy == DMR_DATA_DECRYPTED) && (sms_send_state() == DMR_REQ_OK));
++	th = txHeader();
++	CHECK((th != NULL) && ((th->payload[1] >> 4) == DMR_SAP_PROPRIETARY));
++
++	// Defined short data has no privacy header: the same text goes as ETSI IP text
++	reset();
++	CHECK(sms_send(RADIO_A, false, "short", true, DMR_SMS_FORMAT_ETSI));
++	runMainTask(300);
++	CHECK((sentCount == 1) && (sent[0].kind == 'I') && (strcmp(sent[0].text, "short") == 0) &&
++		  (sentPrivacy == DMR_DATA_DECRYPTED));
++	CHECK((sms_send_state() == DMR_REQ_OK) && !sms_send_confirmed());// confirmed IP data off: done once on air
++
++	// Confirmed: encrypted, ACKed as ever
++	reset();
++	settings.ipConfirmed = DMR_IPC_RULES;
++	CHECK(sms_send(RADIO_A, false, "confirmed secret", true, DMR_SMS_FORMAT_ETSI_IP));
++	runMainTask(300);
++	CHECK((sentCount == 1) && (sent[0].dpf == DMR_DPF_CONFIRMED) && (sentPrivacy == DMR_DATA_DECRYPTED) &&
++		  (strcmp(sent[0].text, "confirmed secret") == 0));
++	th = txHeader();
++	uint8_t tns = (th != NULL) ? ((th->payload[9] >> 4) & 7) : 0;
++	respond(RADIO_A, DMR_SAP_IP, DMR_RESPONSE_ACK(tns), NULL);
++	CHECK(sms_send_state() == DMR_REQ_OK);
++
++	// Encryption on, no key for it: nothing on air, failed with its own event, never tried again
++	reset();
++	privChannel(false, PRIV_KID, true);
++	uint32_t failed = stats.smsFailed;
++	CHECK(sms_send(RADIO_A, false, "no key", true, DMR_SMS_FORMAT_ETSI_IP));
++	runMainTask(300);
++	CHECK((sentCount == 0) && (sms_send_state() == DMR_REQ_FAILED) && (stats.smsFailed == failed + 1));
++	CHECK(dmr_data_last_event().kind == DMR_DATA_EV_SMS_NO_KEY);
++	runMainTask(SMS_ACK_MS + 1000);
++	CHECK(sentCount == 0);
++	// Nor any other packet of ours: a position answer isn't sent either
++	CHECK(!lrrpSend(RADIO_A, (const uint8_t *)"\x05\x08\x22\x03\x00\x00\x01", 7, 0, true) && (sentCount == 0));
++
++	// Received with our key: read, marked
++	reset();
++	privChannel(true, PRIV_KID, false);
++	receiveIPText(false, OUR_ID, RADIO_B, "for your ears", false);
++	runMainTask(500);
++	CHECK(sms_inbox_get(0, &m) && (strcmp(m.text, "for your ears") == 0) && (m.privacy == DMR_DATA_DECRYPTED));
++
++	// With a key we don't have: kept without its text, its sender known; again within the minute not kept twice
++	reset();
++	privChannel(true, PRIV_KID + 1, false);
++	int heard = packetsHeard;
++	receiveIPText(false, OUR_ID, RADIO_C, "can't read this", false);
++	runMainTask(500);
++	CHECK(sms_inbox_get(0, &m) && (m.privacy == DMR_DATA_NO_KEY) && (m.text[0] == '\0') && (m.src == RADIO_C));
++	CHECK((dmr_data_last_event().kind == DMR_DATA_EV_SMS_RECEIVED) && (packetsHeard == heard));
++	uint8_t newest = inboxNewest;
++	uint32_t at = inbox[inboxNewest].receivedAt;
++	receiveIPText(false, OUR_ID, RADIO_C, "nor this", false);
++	runMainTask(500);
++	CHECK((inboxNewest == newest) && (inbox[inboxNewest].receivedAt == at));
++	runMainTask(60000);
++	receiveIPText(false, OUR_ID, RADIO_C, "a minute on", false);
++	runMainTask(500);
++	CHECK(sms_inbox_get(0, &m) && (m.privacy == DMR_DATA_NO_KEY) && (inbox[inboxNewest].receivedAt != at));
++	// To someone else: nothing at all
++	newest = inboxNewest;
++	receiveIPText(false, RADIO_A, RADIO_C, "not ours", false);
++	runMainTask(500);
++	CHECK(inboxNewest == newest);
++
++	// Clear ones still read on our encrypted channel, marked clear
++	reset();
++	privChannel(false, 0, false);
++	receiveIPText(false, OUR_ID, RADIO_B, "in the clear", false);
++	privChannel(true, PRIV_KID, false);
++	runMainTask(500);
++	CHECK(sms_inbox_get(0, &m) && (strcmp(m.text, "in the clear") == 0) && (m.privacy == DMR_DATA_CLEAR));
++
++	privChannel(false, 0, false);
++	dmrDataSetKeyLookup(NULL);
++	runMainTask(2000);
++}
++#endif
++
+ // A modem whose rate 3/4 blocks receivers can't decode: confirmed IP at rate 1/2 from the start; others at rate 3/4
+ static void testNoRate34(void)
+ {
+@@ -2584,6 +2720,9 @@ int main(void)
+ #if !CONFIG_DMR_TMS
+ 	testTmsOff();
+ #endif
++#if CONFIG_DMR_DATA_PRIVACY
++	testDataPrivacy();
++#endif
+ 
+ 	printf(failures ? "# FAILED (%d failures)\n" : "# PASSED (%d failures)\n", failures);
+ 	return failures ? 1 : 0;
+diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
+index 2b0cb71..5371ac7 100644
+--- a/tests/host/radioCoreTest.c
++++ b/tests/host/radioCoreTest.c
+@@ -2273,6 +2273,13 @@ static void test_dmr_channel_privacy(void)
+ 		uint8_t tx_privacy = !tests[i].tx || !tests[i].privacy ? RDMR_PRIVACY_NONE :
+ 			tests[i].type == CP_DMR_PRIV_BASIC ? RDMR_PRIVACY_BASIC : RDMR_PRIVACY_CIPHER;
+ 		CHECK(sm.view.dmr.tx_privacy == tx_privacy);
++#if CONFIG_DMR_DATA_PRIVACY
++		// Our data goes with the voice's algorithm and key; encryption on without one for data (Basic Privacy, no key
++		// in the keyring) and none goes at all (docs/spec/dmr-data.md 14)
++		run(30);
++		CHECK(dmrDataTxPrivate() == tests[i].privacy);
++		CHECK(dmrDataTxBlocked() == (tests[i].privacy && tx_privacy != RDMR_PRIVACY_CIPHER));
++#endif
+ 		unsigned first = sim.air_count;
+ 		req(RREQ_PTT, 1);
+ 		run(660);
+@@ -4044,6 +4051,26 @@ static void test_dmr_voice_features(void)
+ 	run(1000);
+ 	dmr_call_get_stats(&cs1);
+ 	CHECK(cs1.tx_alias_lcs - cs0.tx_alias_lcs >= 1);	// "Q0TEST" in every other superframe (details: dmrCallTest)
++#if CONFIG_DMR_DATA_PRIVACY
++	// Not beside encrypted voice: the alias rides in the clear embedded LC (docs/spec/dmr-data.md 14)
++	{
++		channel_t clear = chans[4];
++		chans[4].dmr_privacy = CP_DMR_PRIV_BASIC;
++		chans[4].dmr_privacy_key = 179;
++		reload_channel();
++		CHECK(d->privacy && !d->alias_tx);
++		dmr_call_get_stats(&cs0);
++		req(RREQ_PTT, 1);
++		run(360 * 4);
++		req(RREQ_PTT, 0);
++		run(1000);
++		dmr_call_get_stats(&cs1);
++		CHECK(cs1.tx_calls > cs0.tx_calls && cs1.tx_alias_lcs == cs0.tx_alias_lcs);
++		chans[4] = clear;
++		reload_channel();
++		CHECK(!d->privacy && d->alias_tx);
++	}
++#endif
+ 	chans[4].alias_tx = 0;
+ 
+ 	// Channel TX time-out from the codeplug
+@@ -5015,6 +5042,24 @@ static void test_position(void)
+ 	run(1000);
+ 	dmr_call_get_stats(&cs1);
+ 	CHECK(cs1.tx_gps_lcs - cs0.tx_gps_lcs >= 1);
++#if CONFIG_DMR_DATA_PRIVACY
++	// Not beside encrypted voice: GPS Info rides in the clear embedded LC (docs/spec/dmr-data.md 14)
++	{
++		channel_t clear = chans[4];
++		chans[4].dmr_privacy = CP_DMR_PRIV_BASIC;
++		chans[4].dmr_privacy_key = 179;
++		reload_channel();
++		position_nmea(rmc, strlen(rmc), true, now);
++		dmr_call_get_stats(&cs0);
++		req(RREQ_PTT, 1);
++		run(360 * 4);
++		req(RREQ_PTT, 0);
++		run(1000);
++		dmr_call_get_stats(&cs1);
++		CHECK(sm.view.dmr.privacy && cs1.tx_calls > cs0.tx_calls && cs1.tx_gps_lcs == cs0.tx_gps_lcs);
++		chans[4] = clear;
++	}
++#endif
+ 	chans[4].alias_tx = 0;
+ 	reload_channel();
+ 	CHECK(ui_svc_setting_set(UI_SET_POS_DMR_CALLS, 1));
+diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
+index 3a4a09b..c0b64d7 100644
+--- a/tests/host/sim/ui_sim.c
++++ b/tests/host/sim/ui_sim.c
+@@ -3038,7 +3038,8 @@ uint8_t ui_svc_crash_tx_state(void)
+ 	return crash_sim.tx;
+ }
+ 
+-static void add_message(uint32_t src, const char *text)
++// A message heard: clear, or encrypted (read with our key, or not: no_key, then no text) (docs/spec/dmr-data.md 14)
++static void add_message_privacy(uint32_t src, const char *text, bool encrypted, bool no_key)
+ {
+ 	if (n_inbox == 8)
+ 		n_inbox--;
+@@ -3050,6 +3051,8 @@ static void add_message(uint32_t src, const char *text)
+ 	inbox[0].at = now_ms;
+ 	strcpy(inbox[0].m.name, contact_name(src, false));
+ 	strncpy(inbox[0].m.text, text, UI_MSG_TEXT_MAX);
++	inbox[0].m.encrypted = encrypted || no_key;
++	inbox[0].m.no_key = no_key;
+ 	ui_event_t ev;
+ 	memset(&ev, 0, sizeof ev);
+ 	ev.kind = UI_EV_MESSAGE;
+@@ -4307,7 +4310,7 @@ static bool run_token(char *t, char *err, size_t len)
+ 		advance(200);
+ 		return true;
+ 	}
+-	if (strcmp(t, "msg") == 0 && arg != NULL) {
++	if ((strcmp(t, "msg") == 0 || strcmp(t, "encmsg") == 0) && arg != NULL) {
+ 		char text[UI_MSG_TEXT_MAX + 1];
+ 		unsigned src = 0;
+ 		if (sscanf(arg, "%u,%143[^\n]", &src, text) != 2) {
+@@ -4317,7 +4320,25 @@ static bool run_token(char *t, char *err, size_t len)
+ 		for (char *p = text; *p; p++)
+ 			if (*p == '_')
+ 				*p = ' ';
+-		add_message(src, text);
++		add_message_privacy(src, text, t[0] == 'e', false);	// encmsg: came encrypted, read with our key
++		advance(200);
++		return true;
++	}
++	// nokeymsg:SRC: one encrypted with a key we don't have (no text); msgnokey:DST: ours not sent, no key for it
++	if (strcmp(t, "nokeymsg") == 0 && arg != NULL) {
++		add_message_privacy((uint32_t)atoi(arg), "", true, true);
++		advance(200);
++		return true;
++	}
++	if (strcmp(t, "msgnokey") == 0 && arg != NULL) {
++		ui_event_t ev;
++		memset(&ev, 0, sizeof ev);
++		ev.kind = UI_EV_MESSAGE_SENT;
++		ev.id = (uint32_t)atoi(arg);
++		ev.ok = false;
++		ev.index = UI_MSG_SENT_NO_KEY;
++		strncpy(ev.name, contact_name(ev.id, false), sizeof ev.name - 1);
++		ui_notify(&ev);
+ 		advance(200);
+ 		return true;
+ 	}
+diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
+index e389b0e..89adc09 100644
+--- a/tests/host/uiFlowTest.c
++++ b/tests/host/uiFlowTest.c
+@@ -364,6 +364,16 @@ static const flow_t flows[] = {
+ #endif
+ 	{ "7 read message, banner up", "msg:9991234,Meet_at_the_north_lot", "ctx", "screen=message", 1, false },
+ 	{ "7 read message later", "msg:9991234,Meet_at_the_north_lot wait:9000", "ok 2 ok", "screen=message", 3, false },
++	// Data privacy (docs/spec/dmr-data.md 14): read with our key, marked; with a key we don't have, no text
++	{ "7 encrypted message read with our key", "encmsg:9991234,Meet_at_the_north_lot", "ctx",
++	  "screen=message shows=encrypted shows=north_lot", 1, false },
++	{ "7 clear message not marked encrypted", "msg:9991234,Meet_at_the_north_lot", "ctx",
++	  "screen=message hides=encrypted", 1, false },
++	{ "7 encrypted message without the key", "nokeymsg:9995678", "ctx",
++	  "screen=message shows=Encrypted_message:_no_key", 1, false },
++	{ "7 encrypted message without the key in the list", "nokeymsg:9995678 wait:9000", "ok 2",
++	  "screen=messages shows=Encrypted", 2, false },
++	{ "7 not sent without the key", "", "msgnokey:9991234", "shows=Not_sent_to shows=Encryption_on", 0, false },
+ 	{ "7 short message has no Full message", "msg:9991234,Meet_at_the_north_lot wait:9000 ok 2 ok", "",
+ 	  "focus=Reply hides=Full_message", 0, false },
+ #if CONFIG_ZONE_SHARE
+diff --git a/tests/host/uiSim.c b/tests/host/uiSim.c
+index 1794277..f44ea31 100644
+--- a/tests/host/uiSim.c
++++ b/tests/host/uiSim.c
+@@ -76,6 +76,13 @@ static const struct { const char *name, *script; } gallery[] = {
+ 	// a text the message screen shortens: Full message, and the whole text on its own page
+ 	{ "message_long", "msg:9991234," LONG_SMS " ctx" },
+ 	{ "message_read", "msg:9991234," LONG_SMS " ctx ok" },
++	// Data privacy (docs/spec/dmr-data.md 14): one read with our key, one with a key we don't have, the list of them,
++	// and ours not sent on an encrypted channel without a key
++	{ "message_encrypted", "encmsg:9991234,Meet_at_the_north_lot_in_15_minutes. ctx" },
++	{ "message_no_key", "nokeymsg:9995678 ctx" },
++	{ "banner_message_no_key", "nokeymsg:9995678" },
++	{ "messages_encrypted", "msg:9992222,Copy_that encmsg:9991234,Meet_at_the_north_lot nokeymsg:9995678 wait:9000 ok 2" },
++	{ "banner_message_not_sent_no_key", "msgnokey:9991234" },
+ #if CONFIG_DSTAR
+ 	{ "dstar_rx", "dstar dlmode:dstar dstarmessage:HELLO_FROM_DM32 dstarposition:423601000,-710000000 dstarrxend ok 6 up ok" },
+ 	{ "dstar_rx_distance", "dstar dlmode:dstar dstarmessage:HELLO_FROM_DM32 dstarposition:423601000,-710000000 dstarrxend ok 6 up ok up" },
