@@ -1,20 +1,21 @@
 diff --git a/config/features.mk b/config/features.mk
-index e4d9019..018f01a 100644
+index e4d9019..29b9ea7 100644
 --- a/config/features.mk
 +++ b/config/features.mk
-@@ -426,6 +426,11 @@ FEATURES += SATELLITE_TLE
+@@ -426,6 +426,12 @@ FEATURES += SATELLITE_TLE
  # The MMDVM hotspot as an M17 modem (CONFIG_HOTSPOT_M17, set with the derived switches above)
  FEATURES += HOTSPOT_M17
  
-+# DMR data privacy (docs/spec/dmr-data.md 14): on a DMR channel with encryption on, text messages, LRRP and ARS go
-+# encrypted with the channel's key or not at all, and calls carry no GPS Info or talker alias. Needs AIR_AES
++# DMR data privacy (docs/spec/dmr-data.md 14): a channel set to Encrypt all traffic sends its text messages, LRRP and
++# ARS encrypted with its AES or Enhanced Privacy key, or not at all, and its calls carry no GPS Info or talker alias;
++# encrypted data received is read with the keyring. Needs AIR_AES
 +CONFIG_DMR_DATA_PRIVACY ?= $(if $(and $(filter y,$(CONFIG_AIR_AES)),$(filter y,$(CONFIG_DMR_PRIVACY))),y,n)
 +FEATURES += DMR_DATA_PRIVACY
 +
  # Experimental RX-only frequency sweep using DM32's FD6818.
  CONFIG_MONITOR_SCAN ?= n
  # Experimental carrier-envelope Morse reception and local practice.
-@@ -497,6 +502,7 @@ $(if $(and $(call feature_on,HOTSPOT_M17),$(if $(and $(call feature_on,HOTSPOT),
+@@ -497,6 +503,7 @@ $(if $(and $(call feature_on,HOTSPOT_M17),$(if $(and $(call feature_on,HOTSPOT),
  $(if $(and $(call feature_on,AIR_RAW),$(if $(call feature_on,AIR),,x)),$(error CONFIG_AIR_RAW=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (an air-framed mode)))
  $(if $(and $(call feature_on,AIR_AES),$(if $(call feature_on,AIR),,x)),$(error CONFIG_AIR_AES=y needs CONFIG_P25=y, CONFIG_NXDN=y or CONFIG_YSF=y (an air-framed mode)))
  $(if $(and $(call feature_on,P25_ADP),$(if $(and $(call feature_on,P25),$(call feature_on,AIR_AES)),,x)),$(error CONFIG_P25_ADP=y needs CONFIG_P25=y and CONFIG_AIR_AES=y))
@@ -22,16 +23,63 @@ index e4d9019..018f01a 100644
  $(if $(and $(call feature_on,P25_DES),$(if $(and $(call feature_on,P25),$(call feature_on,AIR_AES)),,x)),$(error CONFIG_P25_DES=y needs CONFIG_P25=y and CONFIG_AIR_AES=y))
  $(if $(and $(call feature_on,P25_TRUNK),$(if $(call feature_on,P25),,x)),$(error CONFIG_P25_TRUNK=y needs CONFIG_P25=y))
  $(if $(and $(call feature_on,P25),$(if $(call feature_on,DMR),,x)),$(error CONFIG_P25=y needs CONFIG_DMR=y (its talk groups are the codeplug's contacts)))
+diff --git a/core/codeplug/codeplug.c b/core/codeplug/codeplug.c
+index b479e90..64fae3c 100644
+--- a/core/codeplug/codeplug.c
++++ b/core/codeplug/codeplug.c
+@@ -66,6 +66,9 @@ static uint32_t fl_base = DEFAULT_FLASH_BASE;
+ #define CH_FLAG3	0x32u
+ #define FLAG3_CRC_DIAG_MASK	0x18u
+ #define FLAG3_CRC_DIAG_ON	0x08u	// both blank 0xFF and cleared 0x00 leave it off
++// Bits 2-1: "Encrypt all traffic" on a named DMR memory (docs/spec/dmr-data.md 14); 0b01 on, the rest off, as above
++#define FLAG3_DATA_PRIV_MASK	0x06u
++#define FLAG3_DATA_PRIV_ON	0x02u
+ #define CH_FLAG4	0x33u
+ #define CH_SQUELCH	0x37u
+ // Named DMR memory only. AES retains its original marker; adjacent markers
+@@ -916,6 +919,7 @@ static bool openfw_channel(uint16_t number, channel_t *out)
+ 	if (out->mode == RADIO_MODE_DMR) {
+ 		uint8_t bits = r[CH_FLAG3] & FLAG3_CRC_DIAG_MASK;
+ 		out->dmr_crc_diag = bits == 0x10u ? CP_CRC_UNCHECKED : bits == FLAG3_CRC_DIAG_ON ? CP_CRC_COUNT : CP_CRC_OFF;
++		out->dmr_data_privacy = (r[CH_FLAG3] & FLAG3_DATA_PRIV_MASK) == FLAG3_DATA_PRIV_ON;
+ 	}
+ 	uint16_t privacy = le16(&r[CH_DMR_PRIV]);
+ 	if (out->mode == RADIO_MODE_DMR && privacy > CH_DMR_PRIV_BASE && privacy <= CH_DMR_AES128_TX) {
+@@ -1322,6 +1326,11 @@ bool codeplug_set_channel(uint16_t number, const channel_t *ch)
+ 		} else if ((r[CH_FLAG3] & FLAG3_CRC_DIAG_MASK) != FLAG3_CRC_DIAG_MASK) {
+ 			r[CH_FLAG3] &= (uint8_t)~FLAG3_CRC_DIAG_MASK;
+ 		}
++		if (ch->mode == RADIO_MODE_DMR && ch->kind == CODEPLUG_KIND_NONE && ch->dmr_data_privacy) {
++			r[CH_FLAG3] = (uint8_t)((r[CH_FLAG3] & ~FLAG3_DATA_PRIV_MASK) | FLAG3_DATA_PRIV_ON);
++		} else if ((r[CH_FLAG3] & FLAG3_DATA_PRIV_MASK) == FLAG3_DATA_PRIV_ON) {
++			r[CH_FLAG3] &= (uint8_t)~FLAG3_DATA_PRIV_MASK;	// off: other patterns (a blank 0xFF) stay as read
++		}
+ 		uint16_t stored_privacy = le16(&r[CH_DMR_PRIV]);
+ 		if (ch->mode == RADIO_MODE_DMR && ch->kind == CODEPLUG_KIND_NONE &&
+ 		    ch->dmr_privacy > CP_DMR_PRIV_DEFAULT && ch->dmr_privacy <= CP_DMR_PRIV_AES128) {
+diff --git a/core/codeplug/codeplug.h b/core/codeplug/codeplug.h
+index 4e7eb96..7f624de 100644
+--- a/core/codeplug/codeplug.h
++++ b/core/codeplug/codeplug.h
+@@ -62,6 +62,8 @@ typedef struct {
+ 	uint8_t system;
+ 	uint8_t dmr_privacy_key;	// Basic key number or keyring ID; 0 = no key
+ 	uint8_t dmr_privacy;	// CP_DMR_PRIV_*; the VFO keeps AES in vfo_digital and uses this for BASIC / ENHANCED only
++	bool dmr_data_privacy;	// "Encrypt all traffic": with AES or Enhanced Privacy the channel's data goes encrypted too,
++				// or not at all, and its calls carry no talker alias or GPS Info (docs/spec/dmr-data.md 14)
+ 	uint8_t vfo_digital;	// VFO_DIG_* below; runtime only on channels
+ 	uint8_t vfo_nxdn_key;	// AES-256 KID + 1 (0 = clear); VFO_NXDN_KEY_SCRAMBLER: a scrambler KID + 1
+ 	uint16_t vfo_p25_kid;
 diff --git a/core/config.h b/core/config.h
-index 877ba23..abd9e31 100644
+index 877ba23..d95c4ae 100644
 --- a/core/config.h
 +++ b/core/config.h
 @@ -473,6 +473,14 @@
  					 CONFIG_DMR_EMERGENCY || CONFIG_DMR_IP_GATEWAY || CONFIG_ZONE_SHARE || CONFIG_CRASH_REPORT || \
  					 CONFIG_APRS_DMR)
  #endif
-+// DMR data privacy (docs/spec/dmr-data.md 14): on a DMR channel with encryption on, data goes encrypted with the
-+// channel's key or not at all, and calls carry no GPS Info or talker alias
++// DMR data privacy (docs/spec/dmr-data.md 14): a channel set to Encrypt all traffic sends its data encrypted with its
++// key or not at all, and its calls carry no GPS Info or talker alias; encrypted data received is read with the keyring
 +#ifndef CONFIG_DMR_DATA_PRIVACY
 +#define CONFIG_DMR_DATA_PRIVACY		(CONFIG_AIR_AES && CONFIG_DMR_PRIVACY)
 +#endif
@@ -505,7 +553,7 @@ index 94c3a73..2bf9bdd 100644
  			}
  
 diff --git a/core/dmr/dmrData.h b/core/dmr/dmrData.h
-index 5040440..aee650e 100644
+index 5040440..8af5afe 100644
 --- a/core/dmr/dmrData.h
 +++ b/core/dmr/dmrData.h
 @@ -109,10 +109,47 @@ typedef struct
@@ -533,7 +581,7 @@ index 5040440..aee650e 100644
 +{
 +	uint8_t alg;							// DMR_AES_ALG, DMR_AES128_ALG or DMR_ARC4_ALG (dmrAes.h); 0: data goes clear
 +	uint8_t kid;							// the key ID sent in the privacy header
-+	bool    blocked;						// encryption on without a data cipher (Basic Privacy, no key): nothing goes
++	bool    blocked;						// all traffic to encrypt and no key for it: nothing goes
 +	uint8_t key[DMR_DATA_CIPHER_KEY_MAX];
 +} dmrDataCipher_t;
 +// What our packets go with from now on; NULL: clear. The key is copied
@@ -557,7 +605,7 @@ index 5040440..aee650e 100644
  {
  	DMR_DATA_RX_NONE,							// burst consumed, nothing complete yet
 diff --git a/core/dmr/dmrDataService.c b/core/dmr/dmrDataService.c
-index 6e906c0..0326787 100644
+index 6e906c0..2bb33e6 100644
 --- a/core/dmr/dmrDataService.c
 +++ b/core/dmr/dmrDataService.c
 @@ -639,7 +639,7 @@ static void ipTransmit(void)
@@ -573,8 +621,8 @@ index 6e906c0..0326787 100644
  	{
  		return false;
  	}
-+	// On an encrypted channel (docs/spec/dmr-data.md 14): no key for its data, the message doesn't go at all; defined
-+	// short data has no privacy header, so the text goes as ETSI IP text, encrypted
++	// On a channel that encrypts all traffic (docs/spec/dmr-data.md 14): without its key the message doesn't go at all;
++	// defined short data has no privacy header, so the text goes as ETSI IP text, encrypted
 +	if (dmrDataTxBlocked())
 +	{
 +		sms.state = DMR_REQ_FAILED;
@@ -662,16 +710,43 @@ index c08d792..ba8ad21 100644
  
  typedef struct
 diff --git a/core/radio/radio_sm.c b/core/radio/radio_sm.c
-index 2526bc2..8054e5c 100644
+index 2526bc2..aa6347c 100644
 --- a/core/radio/radio_sm.c
 +++ b/core/radio/radio_sm.c
-@@ -2395,6 +2395,15 @@ static void dmr_configure(radio_sm_t *sm)
+@@ -2232,6 +2232,26 @@ static dmrPrivacyKey_t privacy_key;	// the call stack's privacy hook context (ra
+ #include "crypto/aes256.h"
+ static uint8_t dmr_cipher_key[AES256_KEY_BYTES];	// the call stack points here (radio task only)
+ #endif
++#if CONFIG_DMR_DATA_PRIVACY
++// "Encrypt all traffic" (docs/spec/dmr-data.md 14): the voice cipher's algorithm when the channel asks for its data to
++// go encrypted too; 0 when its data goes as ever: the flag off, the VFO, or a channel without a key of its own with a
++// data form (privacy off, the radio's privacy, Basic Privacy)
++static uint8_t data_privacy_alg(const radio_sm_t *sm, dmrPrivacyKey_t k)
++{
++	const channel_t *ch = &sm->view.ch;
++
++	if (sm->view.vfo || !ch->dmr_data_privacy ||
++	    !(ch->dmr_privacy == CP_DMR_PRIV_AES || ch->dmr_privacy == CP_DMR_PRIV_AES128 ||
++	      ch->dmr_privacy == CP_DMR_PRIV_ENHANCED))
++		return 0;
++	switch (k.type) {
++	case DMR_PRIVACY_AES256: return DMR_AES_ALG;
++	case DMR_PRIVACY_AES128: return DMR_AES128_ALG;
++	case DMR_PRIVACY_MOTOROLA_EP: return DMR_ARC4_ALG;
++	default: return 0;
++	}
++}
++#endif
+ 
+ // Hang time (ms) as the call stack's reply window (whole seconds, rounded up); 0 keeps the stack's default
+ static uint8_t hang_s(uint16_t ms, uint8_t dflt)
+@@ -2395,6 +2415,15 @@ static void dmr_configure(radio_sm_t *sm)
  	}
  #endif
  #endif
 +#if CONFIG_DMR_DATA_PRIVACY
-+	// An encrypted channel's calls carry no talker alias: it rides in the clear embedded LC (docs/spec/dmr-data.md 14)
-+	if (privacy) {
++	// Encrypt all traffic: the calls carry no talker alias, it rides in the clear embedded LC (docs/spec/dmr-data.md 14)
++	if (data_privacy_alg(sm, privacy_key) != 0) {
 +		alias = false;
 +#if CONFIG_DMR_TALKER_ALIAS
 +		cfg.tx_alias[0] = '\0';
@@ -681,13 +756,13 @@ index 2526bc2..8054e5c 100644
  #if CONFIG_DMR_EMERGENCY
  	// In emergency: every call carries the emergency service option, goes to the emergency target, and doesn't wait
  	// for a busy channel (docs/spec/dmr-emergency.md 3)
-@@ -2808,6 +2817,13 @@ static void dmr_gps_tx(const radio_sm_t *sm, uint32_t now_ms)
+@@ -2808,6 +2837,13 @@ static void dmr_gps_tx(const radio_sm_t *sm, uint32_t now_ms)
  	int32_t lat, lon;
  	uint32_t err_m;
  	bool send;
 +#if CONFIG_DMR_DATA_PRIVACY
-+	// No position beside encrypted voice: GPS Info rides in the clear embedded LC (docs/spec/dmr-data.md 14)
-+	if (dmr_privacy_pick(sm).type != DMR_PRIVACY_OFF) {
++	// Encrypt all traffic: no position beside the voice, GPS Info rides in the clear embedded LC (dmr-data.md 14)
++	if (data_privacy_alg(sm, dmr_privacy_pick(sm)) != 0) {
 +		dmr_call_set_tx_gps(NULL);
 +		return;
 +	}
@@ -695,7 +770,7 @@ index 2526bc2..8054e5c 100644
  	if (own_position(&lat, &lon, &err_m, &send, now_ms) && (send || sm->view.dmr.gps_tx_channel)) {
  		dmr_gps_t g = { .err = dmr_gps_err_code(err_m), .lat = lat, .lon = lon };
  		dmr_call_set_tx_gps(&g);
-@@ -3754,6 +3770,46 @@ static bool data_own_position(lrrpPosition_t *position, uint32_t now_ms, void *c
+@@ -3754,6 +3790,45 @@ static bool data_own_position(lrrpPosition_t *position, uint32_t now_ms, void *c
  }
  #endif
  
@@ -707,34 +782,33 @@ index 2526bc2..8054e5c 100644
 +	return n != 0 && kid != 0 && codeplug_traffic_key(CODEPLUG_SYSTEM_NONE, alg, kid, key, n) == (int)n;
 +}
 +
-+// Our data goes with the channel's encryption, the algorithm and key its voice uses. Encryption on without a key for it,
-+// or Basic Privacy (no data form), and nothing goes. Looked up again when the channel or its privacy changes
++// A channel set to encrypt all traffic sends its data with the algorithm and key its voice uses, and without that key
++// nothing (its voice is refused too); every other channel's data goes as ever. Looked up again when the channel, its
++// privacy or the setting changes
 +static void data_cipher(const radio_sm_t *sm, uint32_t channel_key)
 +{
 +	static uint32_t last_channel, last_privacy = 0xFFFFFFFFu;
-+	static const uint8_t algs[DMR_PRIVACY_NUM_TYPES] = {
-+		[DMR_PRIVACY_AES256] = DMR_AES_ALG,
-+		[DMR_PRIVACY_AES128] = DMR_AES128_ALG,
-+		[DMR_PRIVACY_MOTOROLA_EP] = DMR_ARC4_ALG,
-+	};
 +	dmrPrivacyKey_t k = dmr_privacy_pick(sm);
-+	uint32_t privacy = (uint32_t)k.type << 16 | k.key;
++	uint8_t alg = data_privacy_alg(sm, k);
++	uint32_t privacy = alg != 0 ? (uint32_t)alg << 24 | (uint32_t)k.type << 16 | k.key : 0;
 +
 +	if (channel_key == last_channel && privacy == last_privacy)
 +		return;
 +	last_channel = channel_key;
 +	last_privacy = privacy;
++	if (alg == 0) {
++		dmrDataSetTxCipher(NULL);
++		return;
++	}
 +	dmrDataCipher_t c;
 +	memset(&c, 0, sizeof c);
-+	if (k.type != DMR_PRIVACY_OFF) {
-+		c.alg = algs[k.type];
-+		c.kid = (uint8_t)k.key;
-+		if (c.alg == 0 || !data_key_lookup(c.alg, c.kid, c.key)) {
-+			c.alg = 0;
-+			c.blocked = true;
-+		}
++	c.alg = alg;
++	c.kid = (uint8_t)k.key;
++	if (!data_key_lookup(c.alg, c.kid, c.key)) {
++		c.alg = 0;
++		c.blocked = true;
 +	}
-+	dmrDataSetTxCipher((c.alg != 0 || c.blocked) ? &c : NULL);
++	dmrDataSetTxCipher(&c);
 +	memset(&c, 0, sizeof c);
 +}
 +#endif
@@ -742,7 +816,7 @@ index 2526bc2..8054e5c 100644
  static void data_init(radio_sm_t *sm)
  {
  	dmrDataEnv_t env = { .txStart = data_tx_start, .channelClear = data_channel_clear,
-@@ -3762,6 +3818,9 @@ static void data_init(radio_sm_t *sm)
+@@ -3762,6 +3837,9 @@ static void data_init(radio_sm_t *sm)
  #if CONFIG_DMR_AIR_QUEUE
  	airqInit();
  #endif
@@ -752,7 +826,7 @@ index 2526bc2..8054e5c 100644
  #if CONFIG_APRS_RX
  	env.position = data_position;
  #endif
-@@ -3849,6 +3908,9 @@ static void data_tick(radio_sm_t *sm, uint32_t now_ms)
+@@ -3849,6 +3927,9 @@ static void data_tick(radio_sm_t *sm, uint32_t now_ms)
  		h = (h ^ vals[i]) * 16777619u;
  	}
  	c.channelKey = h;
@@ -763,7 +837,7 @@ index 2526bc2..8054e5c 100644
  	// Control station passthrough while the PC can take the packets (docs/spec/usb-network.md 5.2)
  	dmrDataServiceSetPassthrough(hostlink_net_passthrough_active());
 diff --git a/core/ui/lang/es.po b/core/ui/lang/es.po
-index 449cf3f..8e63cf6 100644
+index 449cf3f..ab361e8 100644
 --- a/core/ui/lang/es.po
 +++ b/core/ui/lang/es.po
 @@ -87,6 +87,11 @@ msgctxt "MSG_BANNER_FROM"
@@ -819,8 +893,20 @@ index 449cf3f..8e63cf6 100644
  #: core/ui/ui_menus.c
  msgctxt "HINT_OK_CHOOSE_MORE_BACK"
  msgid "OK choose  # more  Back"
+@@ -2832,6 +2847,11 @@ msgctxt "CHAN_LABEL_DMR_PRIVACY"
+ msgid "Privacy"
+ msgstr ""
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_DMR_DATA"
++msgid "Encrypt all traffic"
++msgstr "Cifrar todo el tráfico"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_AES_KEY"
+ msgid "AES-256 key"
 diff --git a/core/ui/lang/fr.po b/core/ui/lang/fr.po
-index f2fdc30..0c59bfc 100644
+index f2fdc30..e7de4a2 100644
 --- a/core/ui/lang/fr.po
 +++ b/core/ui/lang/fr.po
 @@ -87,6 +87,11 @@ msgctxt "MSG_BANNER_FROM"
@@ -876,8 +962,20 @@ index f2fdc30..0c59bfc 100644
  #: core/ui/ui_menus.c
  msgctxt "HINT_OK_CHOOSE_MORE_BACK"
  msgid "OK choose  # more  Back"
+@@ -2832,6 +2847,11 @@ msgctxt "CHAN_LABEL_DMR_PRIVACY"
+ msgid "Privacy"
+ msgstr ""
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_DMR_DATA"
++msgid "Encrypt all traffic"
++msgstr "Chiffrer tout le trafic"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_AES_KEY"
+ msgid "AES-256 key"
 diff --git a/core/ui/lang/it.po b/core/ui/lang/it.po
-index 2d52f03..687a75b 100644
+index 2d52f03..9d72afa 100644
 --- a/core/ui/lang/it.po
 +++ b/core/ui/lang/it.po
 @@ -87,6 +87,11 @@ msgctxt "MSG_BANNER_FROM"
@@ -933,8 +1031,20 @@ index 2d52f03..687a75b 100644
  #: core/ui/ui_menus.c
  msgctxt "HINT_OK_CHOOSE_MORE_BACK"
  msgid "OK choose  # more  Back"
+@@ -2832,6 +2847,11 @@ msgctxt "CHAN_LABEL_DMR_PRIVACY"
+ msgid "Privacy"
+ msgstr ""
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_DMR_DATA"
++msgid "Encrypt all traffic"
++msgstr "Cifra tutto il traffico"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_AES_KEY"
+ msgid "AES-256 key"
 diff --git a/core/ui/lang/zh.po b/core/ui/lang/zh.po
-index c0676ad..48b6036 100644
+index c0676ad..f338505 100644
 --- a/core/ui/lang/zh.po
 +++ b/core/ui/lang/zh.po
 @@ -89,6 +89,11 @@ msgctxt "MSG_BANNER_FROM"
@@ -990,8 +1100,20 @@ index c0676ad..48b6036 100644
  #: core/ui/ui_menus.c
  msgctxt "HINT_OK_CHOOSE_MORE_BACK"
  msgid "OK choose  # more  Back"
+@@ -2834,6 +2849,11 @@ msgctxt "CHAN_LABEL_DMR_PRIVACY"
+ msgid "Privacy"
+ msgstr ""
+ 
++#: core/ui/ui_menus.c
++msgctxt "CHAN_LABEL_DMR_DATA"
++msgid "Encrypt all traffic"
++msgstr "加密所有通信"
++
+ #: core/ui/ui_menus.c
+ msgctxt "CHAN_LABEL_AES_KEY"
+ msgid "AES-256 key"
 diff --git a/core/ui/ui_app.c b/core/ui/ui_app.c
-index da7f0f2..ce1a667 100644
+index da7f0f2..69dd136 100644
 --- a/core/ui/ui_app.c
 +++ b/core/ui/ui_app.c
 @@ -709,7 +709,8 @@ static void handle_event(const ui_event_t *ev)
@@ -1009,7 +1131,7 @@ index da7f0f2..ce1a667 100644
  			station(&b, ev);
  			banner(UI_BANNER_RESULT, false, ev->id, title, NULL);
 +		} else if (ev->index == UI_MSG_SENT_NO_KEY) {
-+			// Encryption on and no key for the channel's data: nothing went (docs/spec/dmr-data.md 14)
++			// The channel encrypts all traffic and its key is missing: nothing went (docs/spec/dmr-data.md 14)
 +			sb_str(&b, TR(SHARE_BANNER_NOT_SENT_TO, "Not sent to "));
 +			station(&b, ev);
 +			banner(UI_BANNER_RESULT, true, ev->id, title,
@@ -1018,7 +1140,7 @@ index da7f0f2..ce1a667 100644
  			sb_str(&b, TR(BANNER_NO_ANSWER_FROM, "No answer from "));
  			station(&b, ev);
 diff --git a/core/ui/ui_menus.c b/core/ui/ui_menus.c
-index dfa36b8..5664641 100644
+index dfa36b8..3cfc088 100644
 --- a/core/ui/ui_menus.c
 +++ b/core/ui/ui_menus.c
 @@ -878,7 +878,7 @@ static void msgs_item(uint16_t i, ui_item_t *it)
@@ -1045,6 +1167,63 @@ index dfa36b8..5664641 100644
  	return message_buffer;
  }
  
+@@ -3010,7 +3015,7 @@ enum { CE_NAME, CE_NUMBER, CE_MODE, CE_CODE, CE_RATE, CE_DEST, CE_ROOM, CE_TRUNK
+        CE_LOW_DEV, CE_BURST,
+        CE_ANI, CE_ANI_SEND, CE_ANI_ID, CE_ANI_DECODE,	// an FM channel's signaling ID (MDC-1200): its type, when it is sent, the ID, decode
+        CE_CC, CE_TS, CE_CONTACT, CE_LIST, CE_ID, CE_DMO, CE_CRC_DIAG, CE_BEEP, CE_ALIAS1, CE_ALIAS2, CE_TOT, CE_SCAN, CE_ECO,
+-       CE_DMR_PRIVACY, CE_DMR_KEY, CE_AES, CE_NXDN_SCRAMBLER,
++       CE_DMR_PRIVACY, CE_DMR_KEY, CE_DMR_DATA, CE_AES, CE_NXDN_SCRAMBLER,
+        CE_ZONES, CE_GO, CE_SHARE, CE_SAVE, CE_SAVE_NEW, CE_COUNT, CE_NONE = 0xFF };
+ 
+ static channel_t ced_ch;		// what the screen shows (the working copy when editing)
+@@ -3132,6 +3137,7 @@ static const struct { uint8_t off, len, bit; } ced_fields[CE_ZONES] = {
+ 	[CE_ANI_SEND] = { offsetof(channel_t, ani_opts), 1, CODEPLUG_ANI_PRE | CODEPLUG_ANI_POST },
+ 	[CE_ANI_DECODE] = { offsetof(channel_t, ani_opts), 1, CODEPLUG_ANI_DECODE },
+ 	[CE_DMR_PRIVACY] = CE_FIELD(dmr_privacy), [CE_DMR_KEY] = CE_FIELD(dmr_privacy_key),
++	[CE_DMR_DATA] = CE_FIELD(dmr_data_privacy),
+ 	[CE_CC] = CE_FIELD(color_code), [CE_TS] = CE_FIELD(timeslot), [CE_CONTACT] = CE_FIELD(contact),
+ 	[CE_LIST] = CE_FIELD(listen_list), [CE_ID] = CE_FIELD(dmr_id), [CE_DMO] = CE_FIELD(dmo),
+ 	[CE_CRC_DIAG] = CE_FIELD(dmr_crc_diag),
+@@ -3636,6 +3642,13 @@ static void ced_build(void)
+ 		    (!CONFIG_DMR_PRIVACY || !dmr || ced_ch.kind != CODEPLUG_KIND_NONE || into ||
+ 		     (r == CE_DMR_KEY && (ced_ch.dmr_privacy == CP_DMR_PRIV_DEFAULT || ced_ch.dmr_privacy == CP_DMR_PRIV_OFF))))
+ 			continue;
++		// Encrypt all traffic (docs/spec/dmr-data.md 14): where the channel names a key of its own with a data form
++		// (AES-256, AES-128, Enhanced Privacy); Basic Privacy, Off and the radio's privacy keep their data as ever
++		if (r == CE_DMR_DATA &&
++		    (!CONFIG_DMR_DATA_PRIVACY || !dmr || ced_ch.kind != CODEPLUG_KIND_NONE || into ||
++		     !(ced_ch.dmr_privacy == CP_DMR_PRIV_AES || ced_ch.dmr_privacy == CP_DMR_PRIV_AES128 ||
++		       ced_ch.dmr_privacy == CP_DMR_PRIV_ENHANCED)))
++			continue;
+ 		if (r == CE_CRC_DIAG && (!CONFIG_DMR_CRC_DIAG || !dmr || ced_ch.kind != CODEPLUG_KIND_NONE ||
+ 					 !board.dmr || !board.dmr->rx_crc_rejected))
+ 			continue;
+@@ -3899,6 +3912,7 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 		TRN(CHAN_LABEL_TALKER_ALIAS_TS2, "Talker alias TS2"), TRN(CHAN_LABEL_TX_TIMEOUT, "TX time-out"),
+ 		TRN(WORD_SCAN, "Scan"), TRN(LABEL_BATTERY_SAVER, "Battery saver"),
+ 		TRN(CHAN_LABEL_DMR_PRIVACY, "Privacy"), TRN(CHAN_LABEL_DMR_KEY, "Key ID"),
++		TRN(CHAN_LABEL_DMR_DATA, "Encrypt all traffic"),
+ 		TRN(CHAN_LABEL_AES_KEY, "AES-256 key"), TRN(CHAN_LABEL_NXDN_SCRAMBLER, "NXDN scrambler"), TRN(TITLE_ZONES, "Zones"),
+ 		TRN(CHAN_ROW_TUNE_TO, "Tune to this ch"), TRN(SHARE_ROW_CHANNEL_TO, GLYPH_SHARE " Share channel to..."),
+ 		TRN(ROW_SAVE, "Save"), TRN(CHAN_ROW_SAVE_AS_NEW, "Save as new channel") };
+@@ -4031,6 +4045,9 @@ static void chinfo_item(uint16_t i, ui_item_t *it)
+ 	case CE_DMR_PRIVACY:
+ 		sb_str(&b, ced_dmr_privacy_name(editing ? (uint8_t)ced_val_or(ch->dmr_privacy) : ch->dmr_privacy));
+ 		break;
++	case CE_DMR_DATA:
++		sb_onoff(&b, ch->dmr_data_privacy);
++		break;
+ 	case CE_DMR_KEY: {
+ 		int32_t key = editing ? ced_val_or(ch->dmr_privacy_key) : ch->dmr_privacy_key;
+ 		if (key > 0)
+@@ -5139,6 +5156,7 @@ static void chinfo_select(uint16_t i, bool hold)
+ 	case CE_LIST: ui_push(SCR_CHPICK, 1); break;
+ #endif
+ 	case CE_DMO: c->dmo = !c->dmo; break;
++	case CE_DMR_DATA: c->dmr_data_privacy = !c->dmr_data_privacy; break;
+ #if CONFIG_DMR_CRC_DIAG
+ 	case CE_CRC_DIAG: c->dmr_crc_diag = (uint8_t)((c->dmr_crc_diag + 1u) % 3u); break;
+ #endif
 diff --git a/core/ui/ui_svc.h b/core/ui/ui_svc.h
 index ebdd5c0..fa89088 100644
 --- a/core/ui/ui_svc.h
@@ -1090,42 +1269,42 @@ index eb05ff5..9b525e0 100644
  		ev.kind = UI_EV_CALL_ALERT;
  		break;
 diff --git a/docs/build-config.md b/docs/build-config.md
-index e16d845..e32d7dd 100644
+index e16d845..5e76fb4 100644
 --- a/docs/build-config.md
 +++ b/docs/build-config.md
 @@ -150,6 +150,7 @@ below are for an STM32F4 radio.
  | `CONFIG_M17_HIFI_DEC` | = M17 | M17 receive through the high-fidelity Codec 2 decoder (`core/codec2/codec2_hifi_3200_dec.c`, `docs/spec/m17.md` 6.1): the reference decoder's steps in integers, matching the floating-point decoder's output to about 55 dB SNR. Off, the smaller fixed-point spectral synthesis decoder in `codec2_fixed_3200.c` decodes instead (about 6 dB SNR against the reference, 1.5 to 2 dB quieter, half the decode time). About 18 KB more flash and 11 KB more of the codec's arena (its lookup tables, copied to RAM), inside `M17_VOICE_ARENA`. The encoder is the same either way. Needs `M17` |
  | `CONFIG_DSTAR_TX_EQ` | = DSTAR | Selectable microphone tone shaping before the D-STAR encoder: Normal, Low cut or Bright (`docs/spec/radio-features.md` 3.6). Normal preserves the existing signal path. Off removes the filter and its menu row. Needs `DSTAR`. |
  | `CONFIG_AIR_AES` | `CONFIG_AIR` | AES-256 voice encryption of the air modes: a P25 or NXDN channel names a key of the radio's keyring (`core/crypto`, [air-encryption.md](spec/air-encryption.md)). Needs P25 or NXDN |
-+| `CONFIG_DMR_DATA_PRIVACY` | `CONFIG_AIR_AES` and `CONFIG_DMR_PRIVACY` | DMR data on an encrypted channel goes encrypted with the voice's algorithm and key (AES-256, AES-128, Enhanced Privacy), or not at all without one; received encrypted data is read with the keyring; no talker alias or GPS Info in encrypted calls ([dmr-data.md](spec/dmr-data.md) 14). Needs AIR_AES and DMR_PRIVACY |
++| `CONFIG_DMR_DATA_PRIVACY` | `CONFIG_AIR_AES` and `CONFIG_DMR_PRIVACY` | A channel's Encrypt all traffic: with its own AES-256, AES-128 or Enhanced Privacy key, its DMR data goes encrypted with the voice's algorithm and key, or not at all without that key, and its calls carry no talker alias or GPS Info; received encrypted data is read with the keyring on every channel ([dmr-data.md](spec/dmr-data.md) 14). Needs AIR_AES and DMR_PRIVACY |
  | `CONFIG_P25_DES` | Board default, otherwise `n` | Legacy DES-OFB voice in conventional P25 memory channels. Needs P25 and AIR_AES. Set the channel's key in the CPS |
  | `CONFIG_AIR_RAW` | n | diagnostics: debug link commands that open an air interface session and move raw symbols and tap samples, for bench tests (`docs/spec/debuglink.md`). Needs P25 or NXDN (an air-framed mode) and DEBUGLINK |
  | `CONFIG_SFR` | = DMR (n where the modem can't) | single frequency repeater: MMDVM SFR (the hotspot, duplex with RX = TX) and Standalone SFR (the repeater and user roles of a channel, `docs/spec/sfr.md`) |
 diff --git a/docs/spec/air-encryption.md b/docs/spec/air-encryption.md
-index 3f7851a..4db74b0 100644
+index 3f7851a..f2f4c59 100644
 --- a/docs/spec/air-encryption.md
 +++ b/docs/spec/air-encryption.md
 @@ -254,6 +254,7 @@ algorithms share the burst-position and late-entry checks and use separate keyri
  | Late-entry MI | Each superframe's AMBE frames carry the NEXT superframe's MI in their least significant bits (four per frame): three Golay(24,12) words hold the 32-bit MI and a 4-bit CRC (x^4 + x + 1, inverted). Bursts A-C carry the words' first halves, D-F the second halves |
  | RX | A PI header with our key ID starts the keystream; another key ID or algorithm stops it, and the call is not played. Superframes lost are counted by the modem's slot counter (up to 64); a call back after a fade keeps its keystream. A frame that is silence on air, or whose C0 word fails, plays as silence. Late entry: a call joined after its PI header starts from burst F's single block (the configured algorithm and key ID) and the superframe's MI fragments, from the next superframe on; the superframe the fragments came in stays silent. A single block with another key ID or algorithm, or none, leaves the call unplayed |
  | No key | The key ID set and no keyring key for it: calls with that key ID are not played and PTT is refused |
-+| Data | Text, position and other packets on the channel go encrypted with the same algorithm and key, and the calls carry no talker alias or GPS Info ([dmr-data.md](dmr-data.md) 14) |
++| Data | With the channel's Encrypt all traffic, its text, position and other packets go encrypted with the same algorithm and key, and its calls carry no talker alias or GPS Info ([dmr-data.md](dmr-data.md) 14) |
  
  AES-256 was checked against a public recording over 10 superframes. For AES-128, a stock radio report supplied
  ALG 0x24, key ID 98 and the PI and late-entry parameters. The host tests compare the derived keystream with OpenSSL
 diff --git a/docs/spec/dmr-data.md b/docs/spec/dmr-data.md
-index 0fee726..fd8d759 100644
+index 0fee726..293f213 100644
 --- a/docs/spec/dmr-data.md
 +++ b/docs/spec/dmr-data.md
 @@ -24,6 +24,7 @@ already decoded), `docs/spec/gotchas.md` 3.6-3.9, 5, 7, 14.1.
  | `CONFIG_DMR_EMERGENCY` | the emergency alarm CSBK, sent and heard (`dmr-emergency.md`; the rest of the emergency is in the radio core) |
  | `CONFIG_DMR_DATA_CORE` | derived, on when any of the above is: the packet data core (`core/dmr/dmrData.c`), the service, confirmed data both ways (12) |
  | `CONFIG_DMR_UDP_COMPRESS` | compressed UDP/IPv4 headers (SAP 3) on transmit (11) |
-+| `CONFIG_DMR_DATA_PRIVACY` | derived, on with `CONFIG_AIR_AES` and `CONFIG_DMR_PRIVACY`: our data encrypted on an encrypted channel, received data read with the keyring (14) |
++| `CONFIG_DMR_DATA_PRIVACY` | derived, on with `CONFIG_AIR_AES` and `CONFIG_DMR_PRIVACY`: a channel's Encrypt all traffic, our data encrypted with its key; received data read with the keyring (14) |
  
  All default to on with DMR (`CONFIG_DMR_TMS` follows `CONFIG_DMR_SMS`). A feature switched off is compiled out of the service (`if (!CONFIG_...)` guards,
  the linker drops what is unused); its API calls return false. With all five off nothing of the data path is built,
-@@ -814,7 +815,16 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
+@@ -814,7 +815,20 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
    the mailbox; ETSI IP text (the builder's octets, the decoder with and without a byte order mark, ours by default,
    received, confirmed, group, duplicates, a stored TMS default), the passthrough table above. Built a second time
    with `CONFIG_DMR_TMS=0` (`dmrDataServiceTestNoTms`): a TMS heard is neither kept nor ACKed, confirmed still gets
@@ -1140,20 +1319,26 @@ index 0fee726..fd8d759 100644
 +  (`fuzz.h`: header fields rewritten with good CRCs, bursts lost, doubled or put in, blocks corrupted, burst types
 +  changed): nothing read past its buffers under `make SANITIZE=1`, a packet decrypted only with the keyring's key, and
 +  damage to a packet's structure never a "decrypted" text that is wrong.
++- Encrypt all traffic (14): `codeplugEditTest` (the flag 3 bits on a named DMR memory, beside the CRC counter's, not on
++  FM), `radioCoreTest` (each privacy type with the setting off and on: what the data layer is handed, talker alias and
++  GPS Info dropped only with the setting on and a key with a data form), `uiFlowTest` (the row after Key ID on AES-256
++  and Enhanced, not on Basic, Off or the radio's privacy, saved with the channel).
  - `tests/host/dmrDataChainTest.c`: end to end through the real slot engine (a model of the chip's receive reports
    and its page 2 / 0x40 / 0x50 writes), the real call stack and the service: call alert in and its ack out (CRC
    with CRC_MCU_Control), TMS in at rate 1/2, 3/4 and 1 and its ACK packet out, our radio check out and its answer
-@@ -838,3 +848,48 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
+@@ -838,3 +852,54 @@ portable (confirmed: also its TMS ACK back). Each failing case was sent at least
    (12.8): the largest datagram each way, the receiver's limit and one block more; one octet more to the air and the
    ICMP reply to the host on firmware with a narrower air MTU only. The
    bench board sends UDP with a `bench_tx` `data --udp-port` job.
 +
 +## 14. Data privacy (`CONFIG_DMR_DATA_PRIVACY`)
 +
-+On a DMR channel with encryption on, our data goes encrypted with the algorithm and key the channel's voice uses, and
-+nothing of ours goes clear: text messages, position answers and reports (LRRP), ARS, the IP gateway's packets. A radio
-+with the same key in its keyring reads it, as it plays the voice. Others see the IDs, the algorithm, the key ID and
-+the MI; the rest is noise. Status: host-tested; not yet checked on air, and checked against another maker's radio only
++A DMR channel with its own AES-256, AES-128 or Enhanced Privacy key can be set to **Encrypt all traffic** (the
++channel editor, after Key ID; off unless set). Its data then goes encrypted with the algorithm and key its voice uses,
++and nothing of ours goes clear: text messages, position answers and reports (LRRP), ARS, the IP gateway's packets. A
++radio with the same key in its keyring reads it, as it plays the voice. Others see the IDs, the algorithm, the key ID
++and the MI; the rest is noise. Every other channel, encrypted or not, sends its data as before. Receiving works on
++every channel: encrypted data is read with the keyring whatever the channel's setting. Status: host-tested; not yet checked on air, and checked against another maker's radio only
 +for ARC4 (14.2).
 +
 +Sources: ETSI TS 102 361-1 9.2.9 (the proprietary header), 9.2.6 to 9.2.10 (the headers, blocks and CRCs as for any
@@ -1162,7 +1347,8 @@ index 0fee726..fd8d759 100644
 +
 +| Item | Rule |
 +|---|---|
-+| Which channels | DMR, privacy (the channel's or the radio's) AES-256, AES-128 or Enhanced Privacy: the voice's algorithm and key ID, the key from the keyring |
++| Setting | `channel_t.dmr_data_privacy`, flag 3 bits 2-1 of a named DMR memory, 0b01 on (open-firmware-cps.md 7.3.3). Offered and in force where the channel names its own AES-256, AES-128 or Enhanced Privacy key; with Basic Privacy (no data form), Off, the radio's privacy and on the VFO the data goes as ever |
++| Which data | The voice's algorithm and key ID, the key from the keyring |
 +| Data header | The packet's own (unconfirmed or confirmed) with SAP 9, proprietary; Blocks to Follow counts the privacy header too |
 +| Privacy header | One burst after it, data type 6 (data header): the user data's SAP and DPF 15; MFID 0x10; the algorithm's low 3 bits in bits 6-4 and 1 (encrypted) in bits 3-0; the key ID; two zero octets; the 32-bit MI; CRC-CCITT masked 0xCC |
 +| User data | The packet's octets (its IP header and all) XORed with the keystream; the pad octets and the CRC-32 stay clear, the CRC-32 covers the encrypted octets |
@@ -1171,13 +1357,16 @@ index 0fee726..fd8d759 100644
 +| MI | From `air_nonce()`, never 0, a new one each packet. A confirmed packet's retries send the same privacy header and MI as its first try |
 +| Size | One burst fewer for the user data (a packet that no longer fits goes as it would without it: refused, or unconfirmed) |
 +| Short data, UDT | Defined short data and UDT have no room for the header: a text in the ETSI short data format goes as ETSI IP text (5.3), a UDT location is refused |
-+| Calls | No talker alias and no GPS Info in the embedded LC of the channel's calls: they would go clear beside encrypted voice |
-+| No key | Encryption on without a data form (Basic Privacy) or without the key: nothing of ours goes. A text fails at once (`DMR_DATA_EV_SMS_NO_KEY`: "Not sent to ...", "Encryption on: no key for messages"), position answers and ARS wait for a channel they can go on |
++| Calls | With the setting on, no talker alias and no GPS Info in the embedded LC of the channel's calls: they would go clear beside encrypted voice |
++| No key | The setting on and the key ID's key not in the keyring (its voice is refused too): nothing of ours goes. A text fails at once (`DMR_DATA_EV_SMS_NO_KEY`: "Not sent to ...", "Encryption on: no key for messages"), position answers and ARS wait for a channel they can go on |
 +| Clear | CSBK signaling (call alert, radio check, the emergency alarm) and the link layer's responses (ACK, NACK) carry no user data and go as ever, as the voice's headers do |
 +| Receive | The inner SAP from the privacy header; the keyring key of its algorithm and key ID decrypts it, whatever our channel's setting. Without one the packet is not read: one to us shows in Messages as "Encrypted message: no key" (one a minute from a sender), a confirmed one is still ACKed (the link layer comes first), nothing goes to the PC, LRRP or APRS |
 +| Marked | A message that came encrypted and was read shows "encrypted" after its time |
 +
 +### 14.1 What the user sees
++
++The setting is a row of the channel editor, after Key ID; the gallery's simulator is built without AES, so it has no
++picture of it.
 +
 +<img src="../ux/screens/240x320/message_encrypted.png" width="200" alt="A message read with our key: From Q1ABC Joe, encrypted">
 +<img src="../ux/screens/240x320/message_no_key.png" width="200" alt="Encrypted message: no key">
@@ -1192,26 +1381,47 @@ index 0fee726..fd8d759 100644
 +- On air: not yet. Two radios with the key, one without, and an SDR are the test: text, position request, ARS.
 +- A radio without the key ACKs a confirmed packet before it finds it can't read it, so the sender's "Delivered" means
 +  the radio got it, not that it was read.
+diff --git a/docs/spec/open-firmware-cps.md b/docs/spec/open-firmware-cps.md
+index 6dbc91d..d55d164 100644
+--- a/docs/spec/open-firmware-cps.md
++++ b/docs/spec/open-firmware-cps.md
+@@ -443,7 +443,7 @@ assuming 500 ms steps (`codeplug.c` `GEN_HANG_UNIT_MS`, `dmr-voice.md` 7); that
+ | 0x2E | 2 | TX contact index, LE, 1-based, 0 = none |
+ | 0x30 | 1 | flag1: bits 0-1 talker alias TX on TS1, bits 2-3 on TS2 (0 off, 1 APRS, 2 text, 3 both). RadioFoundry reads APRS as "our position in this channel's calls" (GPS Info, `dmr-voice.md` 3.1), in builds without APRS too |
+ | 0x31 | 1 | flag2: bit 6 = timeslot 2 (clear = TS1) |
+-| 0x32 | 1 | flag3: bits 6-7 = 0b11 STE, bit 5 non-STE. Bits 4-3 = 0b01 enable the per-channel CRC reject counter on a named DMR memory. Other values leave it off. |
++| 0x32 | 1 | flag3: bits 6-7 = 0b11 STE, bit 5 non-STE. Bits 4-3 = 0b01 enable the per-channel CRC reject counter on a named DMR memory. Other values leave it off. Bits 2-1 = 0b01: Encrypt all traffic on a named DMR memory with its own AES or Enhanced Privacy key ([dmr-data.md](dmr-data.md) 14); other values leave it off |
+ | 0x33 | 1 | flag4: bit 7 power (vendor; superseded by 0x19), bit 6 VOX, bit 5 zone scan skip, bit 4 all-channel scan skip, bit 3 talkaround (unused), bit 2 RX only, bit 1 bandwidth 25 kHz (clear = 12.5 kHz), bit 0 squelch (vendor) |
+ | 0x34 | 2 | VFO offset frequency (vendor; qdmr uses it as the VFO TX offset) |
+ | 0x36 | 1 | VFO flags: bits 4-7 step index (2.5, 5, 6.25, 10, 12.5, 25, 30, 50 kHz); bits 2-3 offset mode (qdmr) |
 diff --git a/docs/user/10-messages-and-signaling.md b/docs/user/10-messages-and-signaling.md
-index 63e79de..7e6b091 100644
+index 63e79de..54cd23d 100644
 --- a/docs/user/10-messages-and-signaling.md
 +++ b/docs/user/10-messages-and-signaling.md
-@@ -105,6 +105,22 @@ formats, whatever the setting. A reply to a DMR inbox message uses DMR.
+@@ -105,6 +105,30 @@ formats, whatever the setting. A reply to a DMR inbox message uses DMR.
  If your radio was set up before ETSI became the default and its data settings were saved, it keeps sending Motorola
  messages until you change the setting.
  
 +## Encrypted channels
 +
-+On a DMR channel with AES-256, AES-128 or Enhanced Privacy, your messages go encrypted with the channel's key, the
-+same as your voice. So do your location answers and reports (LRRP) and your registration (ARS). Radios with the same
-+key read them. Other radios see only that something was sent, and by whom (the IDs aren't encrypted, as with voice).
-+Your calls on such a channel don't send your talker alias or GPS position either.
++Encryption protects a channel's voice. To protect everything else you send on it too, open the channel in the
++channel editor and turn on **Encrypt all traffic** (after **Key ID**). The row is there when the channel has its own
++AES-256, AES-128 or Enhanced Privacy key. With it on:
++
++- Your messages go encrypted with the channel's key, the same as your voice. So do your location answers and reports
++  (LRRP) and your registration (ARS). Radios with the same key read them. Other radios see only that something was
++  sent, and by whom (the IDs aren't encrypted, as with voice).
++- Your calls on the channel don't send your talker alias or GPS position.
++- If the key isn't in the radio, nothing is sent: a message ends at once with **Not sent to ...**, **Encryption on:
++  no key for messages**.
++- An ETSI short message goes as an ETSI message. Short data can't be encrypted.
++
++With it off, and on channels with Basic Privacy (which can't encrypt data), messages and positions go as before.
++
++Your radio reads encrypted messages on any channel, whatever the setting, if it has the key:
 +
 +- A message that came encrypted and that your radio could read shows **encrypted** after its time.
 +- One encrypted with a key your radio doesn't have shows as **Encrypted message: no key**.
-+- With Basic Privacy, or with a key ID whose key isn't in the radio, nothing is sent: a message ends at once with
-+  **Not sent to ...**, **Encryption on: no key for messages**. Basic Privacy can't encrypt data.
-+- An ETSI short message goes as an ETSI message on an encrypted channel. Short data can't be encrypted.
 +- Delivery confirmation means the other radio received the message, not that it had the key to read it.
 +
 +Encrypted messages work between DM-32s running this firmware. Other makers' radios may not read them.
@@ -2122,6 +2332,62 @@ index 31ed66d..28eed61 100644
  run: run-call
  run-call: dmrCallTest dmrCallTestAes dmrAesTest
  	./dmrCallTest
+diff --git a/tests/host/codeplugEditTest.c b/tests/host/codeplugEditTest.c
+index 2298fd0..393750e 100644
+--- a/tests/host/codeplugEditTest.c
++++ b/tests/host/codeplugEditTest.c
+@@ -240,6 +240,43 @@ static void test_dmr_crc_diag_channel(void)
+ 	CHECK(codeplug_channel(10, &back) && !back.dmr_crc_diag);
+ }
+ 
++// Encrypt all traffic (docs/spec/dmr-data.md 14): flag 3 bits 2-1 of a named DMR memory, beside the CRC counter's 4-3
++static void test_dmr_data_privacy_channel(void)
++{
++	fresh();
++	channel_t ch = make("DMR secure", 451000000, 451000000), back;
++	ch.mode = RADIO_MODE_DMR;
++	ch.dmr_privacy = CP_DMR_PRIV_AES;
++	ch.dmr_privacy_key = 3;
++	CHECK(codeplug_set_channel(10, &ch));
++	CHECK(codeplug_channel(10, &back) && !back.dmr_data_privacy);	// off unless set
++
++	ch.dmr_data_privacy = true;
++	CHECK(codeplug_set_channel(10, &ch));
++	CHECK(codeplug_init() == CODEPLUG_OPENFW);
++	CHECK(codeplug_channel(10, &back) && back.dmr_data_privacy && back.dmr_privacy == CP_DMR_PRIV_AES &&
++	      back.dmr_privacy_key == 3);
++	// The CRC counter's bits beside it stay its own, either way
++	ch.dmr_crc_diag = CP_CRC_COUNT;
++	CHECK(codeplug_set_channel(10, &ch) && codeplug_channel(10, &back));
++	CHECK(back.dmr_data_privacy && back.dmr_crc_diag == CP_CRC_COUNT);
++	ch.dmr_data_privacy = false;
++	CHECK(codeplug_set_channel(10, &ch) && codeplug_channel(10, &back));
++	CHECK(!back.dmr_data_privacy && back.dmr_crc_diag == CP_CRC_COUNT);
++	ch.dmr_crc_diag = CP_CRC_OFF;
++	ch.dmr_data_privacy = true;
++	CHECK(codeplug_set_channel(10, &ch) && codeplug_channel(10, &back));
++	CHECK(back.dmr_data_privacy && back.dmr_crc_diag == CP_CRC_OFF);
++
++	// Not kept on an FM channel, nor back from one
++	ch.mode = RADIO_MODE_FM;
++	CHECK(codeplug_set_channel(10, &ch));
++	CHECK(codeplug_channel(10, &back) && !back.dmr_data_privacy);
++	back.mode = RADIO_MODE_DMR;
++	CHECK(codeplug_set_channel(10, &back));
++	CHECK(codeplug_channel(10, &back) && !back.dmr_data_privacy);
++}
++
+ static void test_materialize(void)
+ {
+ 	fresh();
+@@ -941,6 +978,7 @@ int main(void)
+ 	test_materialize();
+ 	test_channel_dmr_aes();
+ 	test_dmr_crc_diag_channel();
++	test_dmr_data_privacy_channel();
+ 	test_unread();
+ 	test_zones();
+ #if CONFIG_DMR
 diff --git a/tests/host/dmrDataPrivacyTest.c b/tests/host/dmrDataPrivacyTest.c
 new file mode 100644
 index 0000000..203c0ad
@@ -2721,42 +2987,177 @@ index c21180c..8859a51 100644
  	printf(failures ? "# FAILED (%d failures)\n" : "# PASSED (%d failures)\n", failures);
  	return failures ? 1 : 0;
 diff --git a/tests/host/radioCoreTest.c b/tests/host/radioCoreTest.c
-index 2b0cb71..5371ac7 100644
+index 2b0cb71..43a9662 100644
 --- a/tests/host/radioCoreTest.c
 +++ b/tests/host/radioCoreTest.c
-@@ -2273,6 +2273,13 @@ static void test_dmr_channel_privacy(void)
- 		uint8_t tx_privacy = !tests[i].tx || !tests[i].privacy ? RDMR_PRIVACY_NONE :
- 			tests[i].type == CP_DMR_PRIV_BASIC ? RDMR_PRIVACY_BASIC : RDMR_PRIVACY_CIPHER;
- 		CHECK(sm.view.dmr.tx_privacy == tx_privacy);
+@@ -812,6 +812,22 @@ static void kv_t3_clear(void)
+ 	kv_t3_n = 0;
+ 	kv_serial++;
+ }
 +#if CONFIG_DMR_DATA_PRIVACY
-+		// Our data goes with the voice's algorithm and key; encryption on without one for data (Basic Privacy, no key
-+		// in the keyring) and none goes at all (docs/spec/dmr-data.md 14)
-+		run(30);
-+		CHECK(dmrDataTxPrivate() == tests[i].privacy);
-+		CHECK(dmrDataTxBlocked() == (tests[i].privacy && tx_privacy != RDMR_PRIVACY_CIPHER));
++static void kv_t3_del(uint16_t key)
++{
++	for (uint8_t i = 0; i < kv_t3_n; i++) {
++		if (kv_t3[i].key == key) {
++			memmove(&kv_t3[i], &kv_t3[i + 1], (kv_t3_n - i - 1u) * sizeof(kv_t3[0]));
++			kv_t3_n--;
++			kv_serial++;
++			return;
++		}
++	}
++}
++// A Motorola Enhanced Privacy key (ID 21) in a keyring slot of its own, for the "Encrypt all traffic" checks
++#define EP_TEST_SLOT	(CODEPLUG_KEY_TRAFFIC + 0x40u)
++static const uint8_t ep_test_key[] = { CODEPLUG_SYSTEM_NONE, 0x21, 21, 0, 0, 0x37, 0x33, 0x74, 0xAB, 0xE8 };
 +#endif
- 		unsigned first = sim.air_count;
- 		req(RREQ_PTT, 1);
- 		run(660);
-@@ -4044,6 +4051,26 @@ static void test_dmr_voice_features(void)
+ // The signaling tones' records (sigtone.h): one per event, kv_sig_len -1 when the key is absent
+ static int16_t kv_sig_len[SIG_EV_COUNT] = { -1, -1, -1 };
+ static uint8_t kv_sig[SIG_EV_COUNT][SIG_REC_LEN];
+@@ -2233,6 +2249,16 @@ static void dmr_start(bool codec)
+ }
+ 
+ #if CONFIG_AIR_AES && CONFIG_DMR_PRIVACY
++#if CONFIG_DMR_DATA_PRIVACY
++// The "Encrypt all traffic" cases run beside the ones that were here before; after them the clock is padded to where it
++// would have been, modulo a period every simulated cadence divides (the 30 ms slot and air steps, NXDN's 80 ms frames,
++// DMR's 360 ms superframes), so the tests after them meet the air simulation in the same phase
++static void run_to_phase(uint32_t since)
++{
++	run((7200u - (now - since) % 7200u) % 7200u);
++}
++#endif
++
+ static void test_dmr_channel_privacy(void)
+ {
+ 	static const uint8_t traffic[] = { CODEPLUG_SYSTEM_NONE, 0x21, 15, 0, 0, 0x37, 0x33, 0x74, 0xAB, 0xE8 };
+@@ -2255,41 +2281,58 @@ static void test_dmr_channel_privacy(void)
+ 	kv_t3_set(CODEPLUG_KEY_TRAFFIC, traffic, sizeof traffic);
+ 	kv_t3_set(CODEPLUG_KEY_TRAFFIC + 1, aes128, sizeof aes128);
+ 	kv_t3_set(CODEPLUG_KEY_TRAFFIC + 2, aes256, sizeof aes256);
+-	zones[0].count = sizeof tests / sizeof tests[0];
+-	for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+-		unsigned n = 1 + i;
+-		chans[n] = channel;
+-		chans[n].dmr_privacy = tests[i].type;
+-		chans[n].dmr_privacy_key = tests[i].key;
+-		used[n] = true;
+-		zones[0].channels[i] = (uint16_t)n;
+-	}
+-	codec_present = true;
+-	start();
+-	for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; i++) {
+-		req(RREQ_ZONE_POS, (int32_t)i);
+-		req(RREQ_DMR_HEAR_ALL, 1);
+-		CHECK(sm.view.dmr.privacy == tests[i].privacy);
+-		uint8_t tx_privacy = !tests[i].tx || !tests[i].privacy ? RDMR_PRIVACY_NONE :
+-			tests[i].type == CP_DMR_PRIV_BASIC ? RDMR_PRIVACY_BASIC : RDMR_PRIVACY_CIPHER;
+-		CHECK(sm.view.dmr.tx_privacy == tx_privacy);
+-		unsigned first = sim.air_count;
+-		req(RREQ_PTT, 1);
+-		run(660);
+-		if (tests[i].tx)
+-			CHECK(sm.view.dmr.state == RDMR_TX && sm.view.dmr.call.encrypted == tests[i].privacy);
+-		req(RREQ_PTT, 0);
+-		run(580);
+-		CHECK((sim.air_count > first) == tests[i].tx);
+-		if (!tests[i].tx || sim.air_count == first)
+-			continue;
+-		CHECK(sim.air[first].kind == DMR_BURST_VOICE_LC_HEADER);
+-		CHECK(((sim.air[first].payload[2] & DMR_SVC_PRIVACY) != 0) == tests[i].privacy);
+-		if (tx_privacy == RDMR_PRIVACY_CIPHER) {
+-			uint8_t alg = tests[i].type == CP_DMR_PRIV_ENHANCED ? 0x21 : tests[i].type == CP_DMR_PRIV_AES128 ? 0x24 : 0x25;
+-			CHECK(sim.air[first + 3].kind == DMR_BURST_PI_HEADER && sim.air[first + 3].payload[0] == alg &&
+-			      sim.air[first + 3].payload[2] == tests[i].key);
++	// Each type twice: the channel's "Encrypt all traffic" off, then on (docs/spec/dmr-data.md 14)
++	for (int pass = 0; pass < 2; pass++) {
++		bool all = pass == 1;
++		uint32_t since = now;
++		zones[0].count = sizeof tests / sizeof tests[0];
++		for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; i++) {
++			unsigned n = 1 + i;
++			chans[n] = channel;
++			chans[n].dmr_privacy = tests[i].type;
++			chans[n].dmr_privacy_key = tests[i].key;
++			chans[n].dmr_data_privacy = all;
++			used[n] = true;
++			zones[0].channels[i] = (uint16_t)n;
++		}
++		codec_present = true;
++		start();
++		for (unsigned i = 0; i < sizeof tests / sizeof tests[0]; i++) {
++			req(RREQ_ZONE_POS, (int32_t)i);
++			req(RREQ_DMR_HEAR_ALL, 1);
++			CHECK(sm.view.dmr.privacy == tests[i].privacy);
++			uint8_t tx_privacy = !tests[i].tx || !tests[i].privacy ? RDMR_PRIVACY_NONE :
++				tests[i].type == CP_DMR_PRIV_BASIC ? RDMR_PRIVACY_BASIC : RDMR_PRIVACY_CIPHER;
++			CHECK(sm.view.dmr.tx_privacy == tx_privacy);
++	#if CONFIG_DMR_DATA_PRIVACY
++			// Encrypt all traffic (docs/spec/dmr-data.md 14): on, the data goes with the voice's algorithm and key, and
++			// without that key not at all; Basic Privacy and Off have no data form and send theirs as ever; off, every
++			// channel's data goes as ever
++			run(30);
++			bool cipher = all && tests[i].type != CP_DMR_PRIV_BASIC && tests[i].type != CP_DMR_PRIV_OFF;
++			CHECK(dmrDataTxPrivate() == cipher);
++			CHECK(dmrDataTxBlocked() == (cipher && !tests[i].tx));
++	#endif
++			unsigned first = sim.air_count;
++			req(RREQ_PTT, 1);
++			run(660);
++			if (tests[i].tx)
++				CHECK(sm.view.dmr.state == RDMR_TX && sm.view.dmr.call.encrypted == tests[i].privacy);
++			req(RREQ_PTT, 0);
++			run(580);
++			CHECK((sim.air_count > first) == tests[i].tx);
++			if (!tests[i].tx || sim.air_count == first)
++				continue;
++			CHECK(sim.air[first].kind == DMR_BURST_VOICE_LC_HEADER);
++			CHECK(((sim.air[first].payload[2] & DMR_SVC_PRIVACY) != 0) == tests[i].privacy);
++			if (tx_privacy == RDMR_PRIVACY_CIPHER) {
++				uint8_t alg = tests[i].type == CP_DMR_PRIV_ENHANCED ? 0x21 : tests[i].type == CP_DMR_PRIV_AES128 ? 0x24 : 0x25;
++				CHECK(sim.air[first + 3].kind == DMR_BURST_PI_HEADER && sim.air[first + 3].payload[0] == alg &&
++				      sim.air[first + 3].payload[2] == tests[i].key);
++			}
+ 		}
++		if (all)
++			run_to_phase(since);
+ 	}
+ 	kv_t3_clear();
+ 	setup_codeplug();
+@@ -4044,6 +4087,42 @@ static void test_dmr_voice_features(void)
  	run(1000);
  	dmr_call_get_stats(&cs1);
  	CHECK(cs1.tx_alias_lcs - cs0.tx_alias_lcs >= 1);	// "Q0TEST" in every other superframe (details: dmrCallTest)
 +#if CONFIG_DMR_DATA_PRIVACY
-+	// Not beside encrypted voice: the alias rides in the clear embedded LC (docs/spec/dmr-data.md 14)
++	// Encrypt all traffic (docs/spec/dmr-data.md 14): no alias beside the encrypted voice, it rides in the clear embedded
++	// LC. With the setting off an encrypted channel still sends it, and Basic Privacy (no data form) sends it too
 +	{
++		static const struct { uint8_t type, key; bool all, alias; } cases[] = {
++			{ CP_DMR_PRIV_ENHANCED, 21, true, false },
++			{ CP_DMR_PRIV_ENHANCED, 21, false, true },
++			{ CP_DMR_PRIV_BASIC, 179, true, true },
++		};
 +		channel_t clear = chans[4];
-+		chans[4].dmr_privacy = CP_DMR_PRIV_BASIC;
-+		chans[4].dmr_privacy_key = 179;
-+		reload_channel();
-+		CHECK(d->privacy && !d->alias_tx);
-+		dmr_call_get_stats(&cs0);
-+		req(RREQ_PTT, 1);
-+		run(360 * 4);
-+		req(RREQ_PTT, 0);
-+		run(1000);
-+		dmr_call_get_stats(&cs1);
-+		CHECK(cs1.tx_calls > cs0.tx_calls && cs1.tx_alias_lcs == cs0.tx_alias_lcs);
++		kv_t3_set(EP_TEST_SLOT, ep_test_key, sizeof ep_test_key);
++		uint32_t since = now;
++		for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++			if (i == 1)
++				since = now;
++			chans[4] = clear;
++			chans[4].dmr_privacy = cases[i].type;
++			chans[4].dmr_privacy_key = cases[i].key;
++			chans[4].dmr_data_privacy = cases[i].all;
++			reload_channel();
++			CHECK(d->privacy && d->alias_tx == cases[i].alias);
++			dmr_call_get_stats(&cs0);
++			req(RREQ_PTT, 1);
++			run(360 * 4);
++			req(RREQ_PTT, 0);
++			run(1000);
++			dmr_call_get_stats(&cs1);
++			CHECK(cs1.tx_calls > cs0.tx_calls && (cs1.tx_alias_lcs > cs0.tx_alias_lcs) == cases[i].alias);
++		}
++		run_to_phase(since);
++		kv_t3_del(EP_TEST_SLOT);
 +		chans[4] = clear;
 +		reload_channel();
 +		CHECK(!d->privacy && d->alias_tx);
@@ -2765,25 +3166,42 @@ index 2b0cb71..5371ac7 100644
  	chans[4].alias_tx = 0;
  
  	// Channel TX time-out from the codeplug
-@@ -5015,6 +5042,24 @@ static void test_position(void)
+@@ -5015,6 +5094,41 @@ static void test_position(void)
  	run(1000);
  	dmr_call_get_stats(&cs1);
  	CHECK(cs1.tx_gps_lcs - cs0.tx_gps_lcs >= 1);
 +#if CONFIG_DMR_DATA_PRIVACY
-+	// Not beside encrypted voice: GPS Info rides in the clear embedded LC (docs/spec/dmr-data.md 14)
++	// Encrypt all traffic (docs/spec/dmr-data.md 14): no GPS Info beside the encrypted voice, it rides in the clear
++	// embedded LC. With the setting off an encrypted channel still sends it, and Basic Privacy sends it too
 +	{
++		static const struct { uint8_t type, key; bool all, gps; } cases[] = {
++			{ CP_DMR_PRIV_ENHANCED, 21, true, false },
++			{ CP_DMR_PRIV_ENHANCED, 21, false, true },
++			{ CP_DMR_PRIV_BASIC, 179, true, true },
++		};
 +		channel_t clear = chans[4];
-+		chans[4].dmr_privacy = CP_DMR_PRIV_BASIC;
-+		chans[4].dmr_privacy_key = 179;
-+		reload_channel();
-+		position_nmea(rmc, strlen(rmc), true, now);
-+		dmr_call_get_stats(&cs0);
-+		req(RREQ_PTT, 1);
-+		run(360 * 4);
-+		req(RREQ_PTT, 0);
-+		run(1000);
-+		dmr_call_get_stats(&cs1);
-+		CHECK(sm.view.dmr.privacy && cs1.tx_calls > cs0.tx_calls && cs1.tx_gps_lcs == cs0.tx_gps_lcs);
++		kv_t3_set(EP_TEST_SLOT, ep_test_key, sizeof ep_test_key);
++		uint32_t since = now;
++		for (unsigned i = 0; i < sizeof cases / sizeof cases[0]; i++) {
++			if (i == 1)
++				since = now;
++			chans[4] = clear;
++			chans[4].dmr_privacy = cases[i].type;
++			chans[4].dmr_privacy_key = cases[i].key;
++			chans[4].dmr_data_privacy = cases[i].all;
++			reload_channel();
++			position_nmea(rmc, strlen(rmc), true, now);
++			dmr_call_get_stats(&cs0);
++			req(RREQ_PTT, 1);
++			run(360 * 4);
++			req(RREQ_PTT, 0);
++			run(1000);
++			dmr_call_get_stats(&cs1);
++			CHECK(sm.view.dmr.privacy && cs1.tx_calls > cs0.tx_calls &&
++			      (cs1.tx_gps_lcs > cs0.tx_gps_lcs) == cases[i].gps);
++		}
++		run_to_phase(since);
++		kv_t3_del(EP_TEST_SLOT);
 +		chans[4] = clear;
 +	}
 +#endif
@@ -2791,7 +3209,7 @@ index 2b0cb71..5371ac7 100644
  	reload_channel();
  	CHECK(ui_svc_setting_set(UI_SET_POS_DMR_CALLS, 1));
 diff --git a/tests/host/sim/ui_sim.c b/tests/host/sim/ui_sim.c
-index 3a4a09b..c0b64d7 100644
+index 3a4a09b..954285e 100644
 --- a/tests/host/sim/ui_sim.c
 +++ b/tests/host/sim/ui_sim.c
 @@ -3038,7 +3038,8 @@ uint8_t ui_svc_crash_tx_state(void)
@@ -2813,7 +3231,18 @@ index 3a4a09b..c0b64d7 100644
  	ui_event_t ev;
  	memset(&ev, 0, sizeof ev);
  	ev.kind = UI_EV_MESSAGE;
-@@ -4307,7 +4310,7 @@ static bool run_token(char *t, char *err, size_t len)
+@@ -3561,6 +3564,10 @@ static bool check(const char *kv, char *err, size_t len)
+ 		const channel_t *saved = n_edits ? &sim_edits[n_edits - 1].ch : NULL;
+ 		snprintf(got, sizeof got, "%u", saved != NULL ? (unsigned)saved->kind : 0u);
+ 	}
++	else if (strcmp(key, "saved_encrypt_all") == 0) {	// the last saved channel's "Encrypt all traffic"
++		const channel_t *saved = n_edits ? &sim_edits[n_edits - 1].ch : NULL;
++		snprintf(got, sizeof got, "%u", saved != NULL && saved->dmr_data_privacy ? 1u : 0u);
++	}
+ 	else if (strcmp(key, "saved_rxonly_hz") == 0) {
+ 		const channel_t *saved = n_edits ? &sim_edits[n_edits - 1].ch : NULL;
+ 		snprintf(got, sizeof got, "%u", saved != NULL && saved->rx_only ? (unsigned)saved->rx_hz : 0);
+@@ -4307,7 +4314,7 @@ static bool run_token(char *t, char *err, size_t len)
  		advance(200);
  		return true;
  	}
@@ -2822,7 +3251,7 @@ index 3a4a09b..c0b64d7 100644
  		char text[UI_MSG_TEXT_MAX + 1];
  		unsigned src = 0;
  		if (sscanf(arg, "%u,%143[^\n]", &src, text) != 2) {
-@@ -4317,7 +4320,25 @@ static bool run_token(char *t, char *err, size_t len)
+@@ -4317,7 +4324,25 @@ static bool run_token(char *t, char *err, size_t len)
  		for (char *p = text; *p; p++)
  			if (*p == '_')
  				*p = ' ';
@@ -2850,7 +3279,7 @@ index 3a4a09b..c0b64d7 100644
  		return true;
  	}
 diff --git a/tests/host/uiFlowTest.c b/tests/host/uiFlowTest.c
-index e389b0e..89adc09 100644
+index e389b0e..bfef6da 100644
 --- a/tests/host/uiFlowTest.c
 +++ b/tests/host/uiFlowTest.c
 @@ -364,6 +364,16 @@ static const flow_t flows[] = {
@@ -2870,6 +3299,32 @@ index e389b0e..89adc09 100644
  	{ "7 short message has no Full message", "msg:9991234,Meet_at_the_north_lot wait:9000 ok 2 ok", "",
  	  "focus=Reply hides=Full_message", 0, false },
  #if CONFIG_ZONE_SHARE
+@@ -1196,6 +1206,25 @@ static const flow_t flows[] = {
+ 	{ "S privacy editable on the channel's Radio's", "chpriv:0,0", "ok 7 4 down ok", "set31=1", 5, false },
+ 	// This channel's key: the channel editor on its key rows; the VFO's: Quick settings with the key tile open
+ 	{ "S privacy: this channel's key", "chpriv:3,12", "ok 7 4 ok", "screen=channel focus=Privacy", 4, false },
++#if CONFIG_DMR_DATA_PRIVACY
++	// The channel's "Encrypt all traffic" (docs/spec/dmr-data.md 14): after Key ID where the channel names its own AES or
++	// Enhanced key (Privacy: Down steps back, Radio's -> AES-128 -> AES-256 -> Enhanced -> Basic -> Off; Radio's keeps
++	// the rows as they were), and saved with the channel
++	{ "Encrypt all traffic: on an AES-256 channel", "ok 7 4 ok ok down down ok", "down down",
++	  "screen=channel focus=Encrypt_all_traffic shows=Off", 2, false },
++	{ "Encrypt all traffic: toggled on", "ok 7 4 ok ok down down ok down down", "ok",
++	  "screen=channel focus=Encrypt_all_traffic shows=On", 1, false },
++	{ "Encrypt all traffic: saved with the channel", "ok 7 4 ok ok down down ok down down ok", "long:ok",
++	  "writes=1 saved_encrypt_all=1", 1, true },
++	{ "Encrypt all traffic: on Enhanced Privacy", "ok 7 4 ok ok down down down ok", "down down",
++	  "screen=channel focus=Encrypt_all_traffic", 2, false },
++	{ "Encrypt all traffic: not with Basic Privacy", "ok 7 4 ok ok down down down down ok", "down down",
++	  "screen=channel focus=Zones", 2, false },
++	{ "Encrypt all traffic: not with privacy off", "ok 7 4 ok ok down down down down down ok", "down",
++	  "screen=channel focus=Zones", 1, false },
++	{ "Encrypt all traffic: not with the radio's privacy", "ok 7 4 ok", "down",
++	  "screen=channel focus=Zones", 1, false },
++#endif
+ 	{ "S privacy: this channel's key, Back returns", "chpriv:3,12", "ok 7 4 ok back", "screen=group", 5, false },
+ 	{ "S privacy: no key on FM", "dlmode:fm", "ok 7 4 ok", "toast=No_key_in_this_mode", 4, false },
+ #if CONFIG_AIR_AES
 diff --git a/tests/host/uiSim.c b/tests/host/uiSim.c
 index 1794277..f44ea31 100644
 --- a/tests/host/uiSim.c
